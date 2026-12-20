@@ -46,11 +46,31 @@ export type EngineeringRun = {
   };
 };
 
+export type StreamEvent = { type: string; [key: string]: any };
+
+/** Subscribe to a run's live activity stream (SSE). Returns an unsubscribe function. */
+export function streamEvents(channel: string, onEvent: (e: StreamEvent) => void, kind: "engineering" | "workflow" = "engineering") {
+  const url = kind === "engineering"
+    ? `${BASE}/engineering/runs/${channel}/events`
+    : `${BASE}/workflows/${channel}/events`;
+  const source = new EventSource(url);
+  source.onmessage = (message) => {
+    try {
+      const parsed = JSON.parse(message.data);
+      if (parsed && parsed.type) onEvent(parsed);
+    } catch { /* ignore malformed frame */ }
+  };
+  source.addEventListener("done", () => source.close());
+  source.onerror = () => source.close();
+  return () => source.close();
+}
+
 export const api = {
   projects: () => req<Project[]>("/projects"),
   createProject: (name: string, mode = "build") =>
     req<Project>("/projects", { method: "POST", body: JSON.stringify({ name, mode }) }),
   agents: () => req<any[]>("/agents"),
+  workflow: (id: string) => req<{ id: string; status: string; state: any }>(`/workflows/${id}`),
   runWorkflow: (project_id: string, objective: string, mode = "build") =>
     req("/workflows", { method: "POST", body: JSON.stringify({ project_id, objective, mode }) }),
   connectRepo: (project_id: string, repo_url: string) =>

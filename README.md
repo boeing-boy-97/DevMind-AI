@@ -57,6 +57,8 @@ curl -X POST localhost:8000/api/v1/engineering/runs \
 8. **Verified fixes** — proposed patches are applied in a per-agent git worktree and the suite is **re-run** to prove the fix; bounded retries and cost budget.
 9. **Pull request** — commit, push branch, open PR with the engineering report (live GitHub API, or clearly-marked simulation when no token).
 
+Every run streams its timeline to the browser over SSE (`/engineering/runs/{id}/events`) — steps, agent messages, applied patches, test results and the PR link appear as they happen. Repairs are bounded and each one is re-verified; a run only reports **COMPLETED** when the suite and scanner are green at the end, otherwise **BLOCKED**.
+
 Verified against a real repository: `pallets/itsdangerous` → 40 files analysed, **297/297 tests passing**, security 98/100, report generated, no files left dirty.
 
 ## Repo Layout

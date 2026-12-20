@@ -5,6 +5,7 @@ from packages.contracts.schemas import AgentTask, AgentResult
 from packages.workflow_engine.engine import engine
 from agents.base.agent import BaseAgent
 from packages.model_router.router import router
+from packages.event_system.events import bus
 
 AGENT_MAP = {
     "requirement_analyst": "Requirement Analyst", "architect": "Solution Architect",
@@ -15,8 +16,12 @@ AGENT_MAP = {
 MAX_REPAIR_ATTEMPTS = 3
 
 class Orchestrator:
-    async def execute(self, project_id: str, objective: str, mode: str = "build") -> dict:
+    async def execute(self, project_id: str, objective: str, mode: str = "build",
+                      channel: str | None = None) -> dict:
         wf_id = f"wf_{uuid.uuid4().hex[:8]}"
+        channel = channel or wf_id
+        bus.publish({"channel": channel, "type": "workflow.started",
+                     "workflow_id": wf_id, "objective": objective, "mode": mode})
         engine.transition("ANALYSING"); engine.transition("PLANNING"); engine.transition("RUNNING")
         plan = [
             AgentTask(task_id="t1", project_id=project_id, workflow_id=wf_id, objective=f"Analyse requirement: {objective}", acceptance_criteria=["spec produced"], allowed_tools=["read_file"]),
@@ -25,8 +30,14 @@ class Orchestrator:
             AgentTask(task_id="t4", project_id=project_id, workflow_id=wf_id, objective="Verify: run tests, security scan, review", acceptance_criteria=["evidence attached"], allowed_tools=["run_tests"]),
         ]
         results = []
-        for t in plan:
-            agent = BaseAgent(); r = await agent.run(t); results.append(r.model_dump())
+        for index, t in enumerate(plan, 1):
+            bus.publish({"channel": channel, "type": "agent.started", "agent": t.task_id,
+                         "objective": t.objective, "index": index, "total": len(plan)})
+            agent = BaseAgent(); r = await agent.run(t)
+            results.append(r.model_dump())
+            bus.publish({"channel": channel, "type": "agent.message", "agent": t.task_id,
+                         "status": r.status, "summary": r.summary[:400], "index": index,
+                         "total": len(plan)})
         # Verification + self-healing loop
         engine.transition("VERIFYING")
         verified = all(r["status"] == "completed" for r in results)
@@ -39,8 +50,11 @@ class Orchestrator:
             verified = fix.status == "completed"
             engine.transition("RUNNING")
         engine.transition("PASS" if verified else "FAILED"); engine.transition("COMPLETED" if verified else "FAILED")
+        bus.publish({"channel": channel, "type": "workflow.completed" if verified else "workflow.failed",
+                     "workflow_id": wf_id, "verified": verified, "cost_usd": round(router.total_cost(), 6)})
+        bus.close(channel, reason="COMPLETED" if verified else "FAILED")
         return {
-            "workflow_id": wf_id, "status": "COMPLETED" if verified else "FAILED", "mode": mode,
+            "workflow_id": wf_id, "channel": channel, "status": "COMPLETED" if verified else "FAILED", "mode": mode,
             "results": results, "repair_attempts": attempts,
             "cost_usd": round(router.total_cost(), 6),
             "report": f"Engineering report: {len(results)} tasks, {attempts} repairs, verified={verified}.",

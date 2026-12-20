@@ -56,3 +56,31 @@ Start a Mode-B engineering run. Runs in the background; poll the GET endpoint.
 
 ### `POST /api/v1/github/pull-requests`
 `{"repo_url", "head", "base", "title", "body"}` → `number`, `url`, `simulated`.
+
+
+## Streaming (SSE)
+
+### `POST /api/v1/workflows` — now asynchronous
+Returns immediately with a queued workflow; execution happens in the background and is streamed.
+
+```json
+{"workflow_id": "wf_c7446f9f", "channel": "wf_c7446f9f", "status": "QUEUED", "mode": "build"}
+```
+
+Poll `GET /api/v1/workflows/{id}` (`QUEUED → RUNNING → COMPLETED|FAILED`) or subscribe to the stream.
+
+### `GET /api/v1/workflows/{id}/events` · `GET /api/v1/engineering/runs/{id}/events`
+`text/event-stream`. Historical events are replayed first, then live events until a terminal one, then `event: done`.
+
+```
+data: {"id":1,"channel":"run_x","type":"run.started","repo_url":"…"}
+data: {"id":7,"channel":"run_x","type":"step","name":"baseline_tests","status":"ok","detail":"297 passed / 0 failed"}
+data: {"id":19,"channel":"run_x","type":"patch.applied","applied":1,"rejected":0,"files":["calc.py"]}
+event: done
+data: {}
+```
+
+### `POST /api/v1/engineering/runs` — new `implement` flag
+`{"repo_url","objective","open_pr","implement": true}` runs one Coding-Agent pass that proposes
+patches for the objective; if a previously green suite regresses, the change is **reverted**
+(`patch.reverted` event) instead of being shipped.

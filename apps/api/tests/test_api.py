@@ -41,3 +41,37 @@ def test_engineering_run_unknown_id():
 
 def test_github_rejects_bad_url():
     assert c.get("/api/v1/github/repository", params={"repo_url": "not-a-repo"}).status_code == 400
+
+
+def test_engineering_events_stream_replays_finished_run():
+    from packages.event_system.events import bus, event
+
+    bus.reset()
+    bus.publish(event("run-test", "step", name="clone", status="ok"))
+    bus.publish(event("run-test", "run.completed", status="COMPLETED"))
+    with c.stream("GET", "/api/v1/engineering/runs/run-test/events") as response:
+        assert response.status_code == 200
+        body = "".join(response.iter_text())
+    assert "run.completed" in body and "clone" in body
+
+
+def test_workflow_lifecycle_is_async_and_streams():
+    project = c.post("/api/v1/projects", json={"name": "Stream"}).json()
+    created = c.post("/api/v1/workflows", json={"project_id": project["id"],
+                                                "objective": "demo build"}).json()
+    assert created["status"] == "QUEUED" and created["workflow_id"].startswith("wf_")
+    wid = created["workflow_id"]
+    for _ in range(60):
+        status = c.get(f"/api/v1/workflows/{wid}").json()["status"]
+        if status not in ("QUEUED", "RUNNING", "CREATED"):
+            break
+        import time as _t
+        _t.sleep(0.1)
+    # Must genuinely complete — a validation error would previously masquerade as FAILED.
+    assert status == "COMPLETED"
+    state = c.get(f"/api/v1/workflows/{wid}").json()["state"]
+    assert len(state["results"]) == 4
+    assert state["report"].startswith("Engineering report")
+    with c.stream("GET", f"/api/v1/workflows/{wid}/events") as response:
+        body = "".join(response.iter_text())
+    assert "workflow.completed" in body or "workflow.failed" in body
