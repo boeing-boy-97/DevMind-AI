@@ -110,3 +110,53 @@ def test_build_lifecycle_generates_project():
     assert c.get(f"/api/v1/builds/{bid}/files", params={"path": "nope.py"}).status_code == 404
     assert c.get("/api/v1/builds/does-not-exist").status_code == 404
     assert c.post("/api/v1/builds", json={"name": "  "}).status_code == 400
+
+
+def _completed_build(name="Deployable App"):
+    import time as _t
+    created = c.post("/api/v1/builds", json={"name": name, "description": "demo",
+                                             "features": ["crud", "tests"],
+                                             "resources": ["task"]}).json()
+    for _ in range(120):
+        build = c.get(f"/api/v1/builds/{created['id']}").json()
+        if build["status"] not in ("QUEUED", "RUNNING"):
+            return build
+        _t.sleep(0.2)
+    return build
+
+
+def test_deployment_providers_endpoint():
+    providers = c.get("/api/v1/deployments/providers").json()
+    assert providers["local"]["available"] is True
+    assert "vercel" in providers
+
+
+def test_local_deploy_of_completed_build():
+    build = _completed_build("Deployable App")
+    assert build["status"] == "COMPLETED"
+    result = c.post("/api/v1/deployments", json={
+        "build_id": build["id"], "environment": "preview", "provider": "local"}).json()
+    assert result["status"] == "deployed", result.get("detail")
+    assert result["url"].startswith("http://127.0.0.1:")
+    assert any("health:" in line for line in result["logs"])
+
+    fetched = c.get(f"/api/v1/deployments/{result['id']}").json()
+    assert fetched["status"] == "deployed" and fetched["logs"]
+    assert any(d["id"] == result["id"] for d in c.get("/api/v1/deployments").json())
+
+
+def test_production_deploy_requires_approval():
+    build = _completed_build("Prod App")
+    blocked = c.post("/api/v1/deployments", json={
+        "build_id": build["id"], "environment": "production", "provider": "local"}).json()
+    assert blocked["status"] == "blocked" and blocked["approval_required"] is True
+
+    approved = c.post("/api/v1/deployments", json={
+        "build_id": build["id"], "environment": "production", "provider": "local",
+        "approve": True}).json()
+    assert approved["status"] == "deployed"
+
+
+def test_deploy_requires_completed_build_and_exists():
+    assert c.post("/api/v1/deployments", json={"build_id": "missing"}).status_code == 404
+    assert c.get("/api/v1/deployments/missing").status_code == 404
