@@ -1,6 +1,7 @@
 """Database layer: SQLAlchemy models, Postgres (Supabase) with SQLite fallback for dev/tests."""
 import os, uuid
-from sqlalchemy import create_engine, Column, String, Text, JSON, DateTime, ForeignKey
+from sqlalchemy import (create_engine, Column, String, Text, JSON, DateTime,
+                        ForeignKey, Integer, Float)
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
 
@@ -118,6 +119,41 @@ class Deployment(Base):
     logs = Column(JSON, default=list)
     report = Column(JSON, default=dict)
     created_at = Column(DateTime, server_default=func.now())
+
+
+class ModelCall(Base):
+    """One LLM call — the unit of telemetry for cost, latency and fallbacks."""
+    __tablename__ = "model_calls"
+    id = Column(String, primary_key=True)
+    created_at = Column(DateTime, server_default=func.now(), index=True)
+    task_type = Column(String, default="", index=True)
+    model = Column(String, default="")
+    provider = Column(String, default="", index=True)
+    prompt_tokens = Column(Integer, default=0)
+    completion_tokens = Column(Integer, default=0)
+    total_tokens = Column(Integer, default=0)
+    cost_usd = Column(Float, default=0.0)
+    latency_ms = Column(Integer, default=0)
+    status = Column(String, default="ok")
+    channel = Column(String, default="")
+    workflow_id = Column(String, default="")
+    agent = Column(String, default="")
+    detail = Column(JSON, default=dict)
+
+
+class KnowledgeEntry(Base):
+    """A searchable engineering artifact: report, decision or note."""
+    __tablename__ = "knowledge_entries"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=True, index=True)
+    kind = Column(String, default="report", index=True)
+    title = Column(String, default="")
+    summary = Column(Text, default="")
+    body = Column(Text, default="")
+    tags = Column(JSON, default=list)
+    content = Column(JSON, default=dict)
+    source_id = Column(String, default="")
+    created_at = Column(DateTime, server_default=func.now(), index=True)
 
 
 class AuditLog(Base):

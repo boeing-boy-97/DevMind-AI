@@ -42,7 +42,10 @@ class BaseAgent:
             if time.time() - started > self.time_limit_s:
                 return AgentResult(status="failed", summary="time budget exceeded", errors=["timeout"])
             try:
-                resp = await router.complete(self.role, self.build_prompt(task, context))
+                resp = await router.complete(
+                    self.role, self.build_prompt(task, context),
+                    context={"workflow_id": task.workflow_id, "agent": self.name,
+                             "channel": task.channel})
                 text = resp.get("text", "")
                 data = extract_json(text)
                 return AgentResult(

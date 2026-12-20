@@ -88,6 +88,8 @@ stays in dry-run until `VERCEL_TOKEN` is configured. Production deployments requ
 |---|---|
 | `POST /api/v1/builds` | Mode A: generate a project from a description |
 | `POST /api/v1/deployments` | Deploy a completed build (local smoke deploy / Vercel dry-run) |
+| `GET /api/v1/usage/summary` · `/usage/calls` | LLM cost, tokens, latency, fallbacks |
+| `GET /api/v1/knowledge` | Search every report, decision and incident |
 | `GET /api/v1/builds/{id}` · `/files` · `/events` | build status, generated files, live stream |
 | `POST /api/v1/engineering/runs` | Start a Mode-B run (repo → analysis → fixes → PR) |
 | `GET /api/v1/engineering/runs/{id}` | Poll run status, steps and full report |
@@ -97,6 +99,13 @@ stays in dry-run until `VERCEL_TOKEN` is configured. Production deployments requ
 | `POST /api/v1/debugging/analyse` | Parse a stack trace, find root cause |
 | `GET /api/v1/github/repository` | Repo metadata, branches, live/simulation mode |
 | `POST /api/v1/github/pull-requests` | Open a PR from a branch |
+
+## Observability
+
+Every model call is persisted (`provider`, `model`, `tokens`, `cost`, `latency`, fallback chain)
+and correlated to the run that caused it. Dev-mode stub calls are billed at **$0.00** — no
+inflated dashboards. Every build and engineering report is also captured into the Knowledge
+Center and becomes searchable memory.
 
 ## Docs
 - `docs/product/PRD.md` · `docs/architecture/SYSTEM_ARCHITECTURE.md` · `docs/agents/AGENT_DESIGN.md`

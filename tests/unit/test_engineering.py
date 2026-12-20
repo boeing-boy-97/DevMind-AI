@@ -30,7 +30,7 @@ def test_pipeline_runs_end_to_end_on_local_repo(tmp_path):
 def _fake_router(monkeypatch, text: str):
     from packages.model_router.router import router as model_router
 
-    async def complete(task_type: str, prompt: str):
+    async def complete(task_type: str, prompt: str, context: dict | None = None):
         return {"text": text, "model": "fake-1", "provider": "fake",
                 "usage": {"total_tokens": 42, "prompt_tokens": 20, "completion_tokens": 22}}
 

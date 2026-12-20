@@ -36,6 +36,10 @@ export type TestReport = {
   framework?: string; command?: string; failures: { test: string; message: string; location: string }[];
   output_tail?: string; bootstrap?: { ecosystem: string; ok: boolean };
 };
+export type KnowledgeEntry = {
+  id: string; kind: string; title: string; summary: string; tags: string[];
+  project_id?: string; source_id?: string; created_at?: string;
+};
 export type EngineeringRun = {
   id: string; status: string; repo_url: string; objective: string; pr_url: string;
   report: {
@@ -104,4 +108,13 @@ export const api = {
   deploy: (body: { build_id: string; environment: string; provider: string; approve?: boolean }) =>
     req<any>("/deployments", { method: "POST", body: JSON.stringify(body) }),
   usage: () => req<{ cost_usd: number; calls: number; plan: string }>("/billing/usage"),
+  usageSummary: () => req<any>("/usage/summary"),
+  usageCalls: (limit = 50) => req<any[]>(`/usage/calls?limit=${limit}`),
+  knowledge: (q = "", kind = "") =>
+    req<{ query: string; count: number; entries: KnowledgeEntry[] }>(
+      `/knowledge?q=${encodeURIComponent(q)}${kind ? `&kind=${kind}` : ""}`),
+  knowledgeEntry: (id: string) => req<any>(`/knowledge/${id}`),
+  knowledgeStats: () => req<{ total: number; by_kind: Record<string, number> }>("/knowledge/stats"),
+  addKnowledge: (body: { title: string; summary?: string; body?: string; kind?: string; tags?: string[] }) =>
+    req("/knowledge", { method: "POST", body: JSON.stringify(body) }),
 };

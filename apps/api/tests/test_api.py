@@ -160,3 +160,56 @@ def test_production_deploy_requires_approval():
 def test_deploy_requires_completed_build_and_exists():
     assert c.post("/api/v1/deployments", json={"build_id": "missing"}).status_code == 404
     assert c.get("/api/v1/deployments/missing").status_code == 404
+
+
+def test_telemetry_captures_workflow_calls():
+    import time as _t
+    project = c.post("/api/v1/projects", json={"name": "Telemetry"}).json()
+    created = c.post("/api/v1/workflows", json={"project_id": project["id"],
+                                                "objective": "measure me"}).json()
+    for _ in range(60):
+        if c.get(f"/api/v1/workflows/{created['workflow_id']}").json()["status"] == "COMPLETED":
+            break
+        _t.sleep(0.1)
+
+    summary = c.get("/api/v1/usage/summary").json()
+    assert summary["calls"] >= 4
+    assert summary["by_provider"]["stub"]["calls"] >= 4
+    assert summary["cost_usd"] == 0.0          # stub work must never be billed
+    assert summary["free_calls"] >= 4
+
+    calls = c.get("/api/v1/usage/calls", params={"limit": 10}).json()
+    assert calls and all({"model", "provider", "tokens", "latency_ms"} <= set(x) for x in calls)
+
+    scoped = c.get("/api/v1/usage/calls", params={"channel": created["workflow_id"]}).json()
+    assert scoped and all(x["channel"] == created["workflow_id"] for x in scoped)
+
+
+def test_knowledge_capture_and_search():
+    import time as _t
+    build = c.post("/api/v1/builds", json={"name": "Knowledge Build", "description": "capture me",
+                                          "features": ["crud"], "resources": ["note"]}).json()
+    for _ in range(120):
+        if c.get(f"/api/v1/builds/{build['id']}").json()["status"] not in ("QUEUED", "RUNNING"):
+            break
+        _t.sleep(0.2)
+
+    stats = c.get("/api/v1/knowledge/stats").json()
+    assert stats["total"] >= 1 and stats["by_kind"].get("report", 0) >= 1
+
+    found = c.get("/api/v1/knowledge", params={"q": "Knowledge Build"}).json()
+    assert found["count"] >= 1
+    entry_id = found["entries"][0]["id"]
+
+    detail = c.get(f"/api/v1/knowledge/{entry_id}").json()
+    assert detail["title"] and detail["kind"] == "report"
+
+    note = c.post("/api/v1/knowledge", json={"title": "We chose SQLite for dev",
+                                            "summary": "faster iteration",
+                                            "body": "Postgres in prod"}).json()
+    assert note["kind"] == "note"
+    assert c.get("/api/v1/knowledge", params={"q": "sqlite iteration"}).json()["count"] >= 1
+
+
+def test_knowledge_404():
+    assert c.get("/api/v1/knowledge/missing-id").status_code == 404

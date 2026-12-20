@@ -135,3 +135,32 @@ Rules enforced server-side:
 
 ### `GET /api/v1/deployments` · `GET /api/v1/deployments/{id}` · `/events`
 History, single deployment with logs, and an SSE stream (`deploy.started`, `deploy.logs`, terminal event).
+
+
+## Telemetry
+
+### `GET /api/v1/usage/summary`
+```json
+{"calls": 20, "tokens": 2728, "cost_usd": 0.0, "avg_latency_ms": 0,
+ "fallbacks": 0, "free_calls": 20, "budget_usd": 2.0,
+ "by_provider": {"stub": {"calls": 20, "tokens": 2728, "cost_usd": 0.0, "avg_latency_ms": 0}},
+ "by_model": {...}, "by_task": {...}, "live_session": {...}}
+```
+
+### `GET /api/v1/usage/calls?limit=50&channel=wf_xxx`
+Recent calls with `task`, `model`, `provider`, `tokens`, `cost_usd`, `latency_ms`, `status`,
+`agent`, `channel`, `at`.
+
+## Knowledge Center
+
+### `GET /api/v1/knowledge?q=&kind=&limit=`
+Ranked search (`q`) or newest-first listing. Returns `{query, count, entries[]}`.
+
+### `GET /api/v1/knowledge/stats` · `GET /api/v1/knowledge/{id}`
+Kind histogram; full entry with structured `content`.
+
+### `POST /api/v1/knowledge`
+`{"title", "summary", "body", "kind", "tags"}` — record a decision, note or incident manually.
+
+Reports from builds, engineering runs and workflows are ingested automatically (`source_id` =
+run id, idempotent).

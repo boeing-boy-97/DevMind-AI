@@ -1,11 +1,14 @@
 import asyncio, logging, os, tempfile, shutil
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
 import json, uuid
-from app.db import get_db, SessionLocal, Project, Workflow, AgentTask, Repository, Artifact, TestRun, EngineeringRun, BuildRun, Deployment, audit
+from app.db import (get_db, SessionLocal, Project, Workflow, AgentTask, Repository,
+                    Artifact, TestRun, EngineeringRun, BuildRun, Deployment, ModelCall,
+                    KnowledgeEntry, audit)
 from app.auth import get_current_user
 from agents.orchestrator.orchestrator import orchestrator
 from packages.repository_indexer.indexer import analyse_repo
@@ -17,6 +20,7 @@ from agents.orchestrator.engineering import pipeline as engineering_pipeline
 from agents.orchestrator.build import build_pipeline, list_project_files
 from packages.deploy.base import provider_status
 from packages.deploy.service import deploy_project
+from packages.knowledge.store import KINDS, build_body, search, summarize_run
 from agents.debugging.agent import DebuggingAgent
 from packages.contracts.schemas import AgentTask as AgentTaskSchema
 
@@ -101,7 +105,8 @@ def _run_workflow(wid: str, project_id: str, objective: str, mode: str):
         if wf:
             wf.status = "RUNNING"
             db.commit()
-        result = asyncio.run(orchestrator.execute(project_id, objective, mode, channel=wid))
+        result = asyncio.run(orchestrator.execute(project_id, objective, mode,
+                                                  channel=wid, workflow_id=wid))
         wf = db.query(Workflow).filter(Workflow.id == wid).first()
         if wf:
             wf.status = result["status"]
@@ -111,6 +116,11 @@ def _run_workflow(wid: str, project_id: str, objective: str, mode: str):
         db.add(Artifact(project_id=project_id, type="engineering_report",
                         content={"report": result["report"], "cost_usd": result["cost_usd"]}))
         db.commit()
+        try:
+            ingest_run(db, "report", {**result, "name": objective[:120]}, project_id,
+                       source_id=wid)
+        except Exception:  # noqa: BLE001 - capture must not fail the workflow
+            log.exception("failed to ingest workflow report %s", wid)
     except Exception as exc:  # noqa: BLE001
         log.exception("workflow %s crashed", wid)
         wf = db.query(Workflow).filter(Workflow.id == wid).first()
@@ -328,6 +338,10 @@ def _run_engineering(run_id: str, project_id: str, repo_url: str, objective: str
         run.report = result
         run.pr_url = (result.get("pull_request") or {}).get("url", "")
         db.commit()
+        try:
+            ingest_run(db, "report", result, project_id or None, source_id=run_id)
+        except Exception:  # noqa: BLE001 - knowledge capture must not fail the run
+            log.exception("failed to ingest engineering report %s", run_id)
     except Exception as exc:  # noqa: BLE001 - surfaced to the run record
         log.exception("engineering run %s crashed", run_id)
         run = db.query(EngineeringRun).filter(EngineeringRun.id == run_id).first()
@@ -432,6 +446,10 @@ def _run_build(build_id: str, project_id: str, name: str, description: str,
         run.path = result.get("path", "")
         run.repo_url = (result.get("repository") or {}).get("html_url", "")
         db.commit()
+        try:
+            ingest_run(db, "report", result, project_id or None, source_id=build_id)
+        except Exception:  # noqa: BLE001
+            log.exception("failed to ingest build report %s", build_id)
     except Exception as exc:  # noqa: BLE001
         log.exception("build %s crashed", build_id)
         run = db.query(BuildRun).filter(BuildRun.id == build_id).first()
@@ -494,6 +512,140 @@ def build_files(bid: str, path: Optional[str] = None, db: Session = Depends(get_
                 return entry
         raise HTTPException(404, "File not found")
     return {"path": run.path, "count": len(files), "files": files}
+
+
+# --------------------------------------------------------------------------
+# Knowledge Center
+# --------------------------------------------------------------------------
+def ingest_run(db: Session, kind: str, report: dict, project_id: str | None = None,
+               source_id: str = "") -> KnowledgeEntry:
+    """Store a run report as a searchable knowledge entry (idempotent per source)."""
+    title, summary, tags = summarize_run(kind, report)
+    if source_id:
+        existing = db.query(KnowledgeEntry).filter(KnowledgeEntry.source_id == source_id).first()
+        if existing:
+            existing.title, existing.summary, existing.tags = title, summary, tags
+            existing.body = build_body(title, summary, report)
+            existing.content = report
+            db.commit()
+            return existing
+    entry = KnowledgeEntry(
+        project_id=project_id or None, kind=kind, title=title, summary=summary, tags=tags,
+        body=build_body(title, summary, report), content=report, source_id=source_id)
+    db.add(entry); db.commit(); db.refresh(entry)
+    return entry
+
+
+class KnowledgeIn(BaseModel):
+    title: str
+    summary: str = ""
+    body: str = ""
+    kind: str = "note"
+    tags: list[str] = []
+    project_id: Optional[str] = None
+
+
+@router.get("/knowledge")
+def list_knowledge(q: str = "", kind: Optional[str] = None, limit: int = 25,
+                   db: Session = Depends(get_db), user=Depends(get_current_user)):
+    query = db.query(KnowledgeEntry)
+    if kind:
+        query = query.filter(KnowledgeEntry.kind == kind)
+    rows = query.order_by(KnowledgeEntry.created_at.desc()).limit(500).all()
+    entries = [{"id": r.id, "kind": r.kind, "title": r.title, "summary": r.summary,
+                "tags": r.tags or [], "project_id": r.project_id, "source_id": r.source_id,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "body": r.body or ""} for r in rows]
+    results = search(entries, q, kind=None, limit=limit) if q else entries[:limit]
+    for item in results:
+        item.pop("body", None)
+    return {"query": q, "count": len(results), "entries": results}
+
+
+@router.get("/knowledge/stats")
+def knowledge_stats(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    rows = db.query(KnowledgeEntry.kind, func.count(KnowledgeEntry.id)).group_by(
+        KnowledgeEntry.kind).all()
+    total = db.query(func.count(KnowledgeEntry.id)).scalar() or 0
+    return {"total": total, "by_kind": {kind: count for kind, count in rows}}
+
+
+@router.get("/knowledge/{kid}")
+def get_knowledge(kid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    entry = db.query(KnowledgeEntry).filter(KnowledgeEntry.id == kid).first()
+    if not entry:
+        raise HTTPException(404, "Knowledge entry not found")
+    return {"id": entry.id, "kind": entry.kind, "title": entry.title,
+            "summary": entry.summary, "tags": entry.tags or [], "content": entry.content,
+            "created_at": entry.created_at.isoformat() if entry.created_at else None}
+
+
+@router.post("/knowledge")
+def create_knowledge(body: KnowledgeIn, db: Session = Depends(get_db),
+                     user=Depends(get_current_user)):
+    kind = body.kind if body.kind in KINDS else "note"
+    entry = KnowledgeEntry(
+        project_id=body.project_id, kind=kind, title=body.title.strip()[:200],
+        summary=body.summary[:2000], tags=body.tags[:10],
+        body=build_body(body.title, body.summary, body.body),
+        content={"body": body.body, "author": user.get("email")})
+    db.add(entry); db.commit(); db.refresh(entry)
+    audit(db, "knowledge.create", user["email"])
+    return {"id": entry.id, "title": entry.title, "kind": entry.kind}
+
+
+# --------------------------------------------------------------------------
+# Usage / telemetry
+# --------------------------------------------------------------------------
+@router.get("/usage/summary")
+def usage_summary(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    from packages.model_router.router import router as mr
+
+    totals = db.query(
+        func.count(ModelCall.id), func.coalesce(func.sum(ModelCall.total_tokens), 0),
+        func.coalesce(func.sum(ModelCall.cost_usd), 0.0),
+        func.coalesce(func.avg(ModelCall.latency_ms), 0.0)).one()
+
+    def grouped(column):
+        rows = db.query(column, func.count(ModelCall.id),
+                        func.coalesce(func.sum(ModelCall.total_tokens), 0),
+                        func.coalesce(func.sum(ModelCall.cost_usd), 0.0),
+                        func.coalesce(func.avg(ModelCall.latency_ms), 0.0)) \
+            .group_by(column).all()
+        return {(row[0] or "unknown"): {"calls": row[1], "tokens": int(row[2]),
+                                        "cost_usd": round(float(row[3]), 6),
+                                        "avg_latency_ms": round(float(row[4]))}
+                for row in rows}
+
+    fallbacks = db.query(func.count(ModelCall.id)).filter(ModelCall.status == "fallback").scalar() or 0
+    free = db.query(func.count(ModelCall.id)).filter(ModelCall.provider == "stub").scalar() or 0
+    return {
+        "persisted": True,
+        "calls": totals[0] or 0,
+        "tokens": int(totals[1] or 0),
+        "cost_usd": round(float(totals[2] or 0.0), 6),
+        "avg_latency_ms": round(float(totals[3] or 0.0)),
+        "fallbacks": fallbacks,
+        "free_calls": free,
+        "budget_usd": mr.max_cost_usd,
+        "by_model": grouped(ModelCall.model),
+        "by_provider": grouped(ModelCall.provider),
+        "by_task": grouped(ModelCall.task_type),
+        "live_session": mr.summary(),
+    }
+
+
+@router.get("/usage/calls")
+def usage_calls(limit: int = Query(50, ge=1, le=200), channel: Optional[str] = None,
+                db: Session = Depends(get_db), user=Depends(get_current_user)):
+    query = db.query(ModelCall)
+    if channel:
+        query = query.filter(ModelCall.channel == channel)
+    rows = query.order_by(ModelCall.created_at.desc()).limit(limit).all()
+    return [{"id": r.id, "task": r.task_type, "model": r.model, "provider": r.provider,
+             "tokens": r.total_tokens, "cost_usd": r.cost_usd, "latency_ms": r.latency_ms,
+             "status": r.status, "agent": r.agent, "channel": r.channel,
+             "at": r.created_at.isoformat() if r.created_at else None} for r in rows]
 
 
 class DeployIn(BaseModel):
