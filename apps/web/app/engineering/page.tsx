@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { api, Analysis, EngineeringRun, Project, StreamEvent, streamEvents } from "../../lib/api";
 
 const statusColor: Record<string, string> = {
-  ok: "#16a34a", completed: "#16a34a", RUNNING: "#2563eb", QUEUED: "#64748b",
-  failed: "#dc2626", FAILED: "#dc2626", BLOCKED: "#d97706", skipped: "#94a3b8",
+  ok: "var(--green)", completed: "var(--green)", RUNNING: "#2563eb", QUEUED: "#64748b",
+  failed: "var(--red)", FAILED: "var(--red)", BLOCKED: "var(--amber)", skipped: "#94a3b8",
 };
 
 export default function Engineering() {
@@ -83,7 +83,7 @@ export default function Engineering() {
           <button onClick={analyse} disabled={!!busy}>{busy === "analyse" ? "Analysing…" : "Analyse repository"}</button>
           <button onClick={start} disabled={!!busy}>{busy === "start" ? "Starting…" : "Run engineering task"}</button>
         </div>
-        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+        {error && <p style={{ color: "var(--red)" }}>{error}</p>}
       </div>
 
       {repoMeta && (
@@ -135,7 +135,7 @@ export default function Engineering() {
 
       {run && (
         <div className="card">
-          <h2>Engineering run <code>{run.id.slice(0, 8)}</code> — <span style={{ color: statusColor[run.status] || "#334155" }}>{run.status}</span></h2>
+          <h2>Engineering run <code>{run.id.slice(0, 8)}</code> — <span style={{ color: statusColor[run.status] || "var(--text-2)" }}>{run.status}</span></h2>
           {report?.report && <p>{report.report}</p>}
           <div className="stats">
             <div><strong>{tests?.passed ?? 0}</strong><span>tests passed</span></div>
@@ -145,7 +145,7 @@ export default function Engineering() {
           </div>
           {report?.steps && (
             <ol className="steps">{report.steps.map((s, i) => (
-              <li key={i}><span style={{ color: statusColor[s.status] || "#334155" }}>{s.status}</span> <strong>{s.step}</strong> — {s.detail}</li>))}
+              <li key={i}><span style={{ color: statusColor[s.status] || "var(--text-2)" }}>{s.status}</span> <strong>{s.step}</strong> — {s.detail}</li>))}
             </ol>
           )}
           {tests?.bootstrap && <p className="muted">Dependencies installed ({tests.bootstrap.ecosystem}) before testing.</p>}

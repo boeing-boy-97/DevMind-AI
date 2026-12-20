@@ -23,7 +23,7 @@ export default function Testing() {
         <label>Repository URL (blank = the API host&apos;s working directory)</label>
         <input value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} placeholder="https://github.com/owner/repo" />
         <button onClick={run} disabled={busy}>{busy ? "Running tests…" : "Run test suite"}</button>
-        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+        {error && <p style={{ color: "var(--red)" }}>{error}</p>}
       </div>
       {report && (
         <div className="card">

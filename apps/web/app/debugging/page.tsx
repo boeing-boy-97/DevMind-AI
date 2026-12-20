@@ -23,7 +23,7 @@ export default function Debugging() {
         <textarea rows={10} value={trace} onChange={(e) => setTrace(e.target.value)}
           placeholder={'Traceback (most recent call last):\n  File "/app/service.py", line 42, in run\n    x = 1 / 0\nZeroDivisionError: division by zero'} />
         <button onClick={analyse} disabled={busy || trace.trim().length < 10}>{busy ? "Analysing…" : "Analyse trace"}</button>
-        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+        {error && <p style={{ color: "var(--red)" }}>{error}</p>}
       </div>
       {result && (
         <div className="card">

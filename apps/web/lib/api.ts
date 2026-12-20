@@ -120,7 +120,14 @@ export const api = {
   deployment: (id: string) => req<any>(`/deployments/${id}`),
   deploy: (body: { build_id: string; environment: string; provider: string; approve?: boolean }) =>
     req<any>("/deployments", { method: "POST", body: JSON.stringify(body) }),
-  usage: () => req<{ cost_usd: number; calls: number; plan: string }>("/billing/usage"),
+  usage: () => req<{
+    plan: string;
+    cost_usd: number;
+    calls: number;
+    quota_usd: number;
+    remaining_usd: number;
+    live_session: { cost_usd: number; calls: number };
+  }>("/billing/usage"),
   usageSummary: () => req<any>("/usage/summary"),
   usageCalls: (limit = 50) => req<any[]>(`/usage/calls?limit=${limit}`),
   knowledge: (q = "", kind = "") =>
@@ -130,6 +137,24 @@ export const api = {
   knowledgeStats: () => req<{ total: number; by_kind: Record<string, number> }>("/knowledge/stats"),
   addKnowledge: (body: { title: string; summary?: string; body?: string; kind?: string; tags?: string[] }) =>
     req("/knowledge", { method: "POST", body: JSON.stringify(body) }),
+  secrets: () => req<{
+    secrets: { name: string; key_id: string; fingerprint: string; updated_at: string }[];
+    count: number;
+    vault: { active_key: string | null; key_ids: string[]; previous_keys?: string[]; rotation_pending: boolean };
+    stale: string[];
+  }>("/secrets"),
+  putSecret: (name: string, value: string) =>
+    req<{ name: string; key_id: string; fingerprint: string; updated_at: string }>("/secrets", {
+      method: "POST",
+      body: JSON.stringify({ name, value }),
+    }),
+  deleteSecret: (name: string) =>
+    req<{ deleted: string }>(`/secrets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  rotateSecrets: () =>
+    req<{ rotated: number; failed: string[]; active_key: string; remaining_stale: number }>(
+      "/secrets/rotate",
+      { method: "POST" },
+    ),
   systemStatus: () => req<{
     auth: { mode: string; strict_isolation: boolean; role: string; tenant: string };
     vault: { configured: boolean; active_key: string | null; rotation_pending: boolean };

@@ -116,7 +116,7 @@ export default function Build() {
         <button onClick={start} disabled={busy || name.trim().length < 2}>
           {busy ? "Building…" : "Generate application"}
         </button>
-        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+        {error && <p style={{ color: "var(--red)" }}>{error}</p>}
       </div>
 
       {live.length > 0 && (
@@ -135,7 +135,7 @@ export default function Build() {
       {build && (
         <div className="card">
           <h2>
-            {build.name} — <span style={{ color: build.status === "COMPLETED" ? "#16a34a" : "#d97706" }}>
+            {build.name} — <span style={{ color: build.status === "COMPLETED" ? "var(--green)" : "var(--amber)" }}>
               {build.status}
             </span>
           </h2>

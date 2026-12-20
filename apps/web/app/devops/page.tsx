@@ -10,7 +10,7 @@ type Deployment = {
 };
 
 const statusColor: Record<string, string> = {
-  deployed: "#16a34a", blocked: "#d97706", failed: "#dc2626", dry_run: "#0284c7",
+  deployed: "var(--green)", blocked: "var(--amber)", failed: "var(--red)", dry_run: "#0284c7",
 };
 
 export default function DevOps() {
@@ -93,14 +93,14 @@ export default function DevOps() {
         <button onClick={deploy} disabled={busy || !buildId}>
           {busy ? "Deploying…" : "Deploy"}
         </button>
-        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+        {error && <p style={{ color: "var(--red)" }}>{error}</p>}
       </div>
 
       {result && (
         <div className="card">
           <h2>
             {result.status.replace("_", " ")}{" "}
-            <span style={{ color: statusColor[result.status] || "#334155" }}>·</span>{" "}
+            <span style={{ color: statusColor[result.status] || "var(--text-2)" }}>·</span>{" "}
             {result.environment} / {result.provider}
           </h2>
           {result.detail && <p>{result.detail}</p>}
@@ -108,7 +108,7 @@ export default function DevOps() {
             <p><a href={result.url} target="_blank" rel="noreferrer">{result.url}</a></p>
           )}
           {result.approval_required && (
-            <p style={{ color: "#d97706" }}>Approval is required for production deployments.</p>
+            <p style={{ color: "var(--amber)" }}>Approval is required for production deployments.</p>
           )}
           {result.logs?.length > 0 && (
             <details open><summary>Deployment logs</summary><pre>{result.logs.join("\n")}</pre></details>
@@ -128,7 +128,7 @@ export default function DevOps() {
                   <td><small>{d.build_id?.slice(0, 8)}</small></td>
                   <td>{d.environment}</td>
                   <td>{d.provider}</td>
-                  <td><span style={{ color: statusColor[d.status] || "#334155" }}>{d.status}</span></td>
+                  <td><span style={{ color: statusColor[d.status] || "var(--text-2)" }}>{d.status}</span></td>
                   <td>{d.url ? <a href={d.url} target="_blank" rel="noreferrer">open</a> : "—"}</td>
                 </tr>
               ))}
