@@ -35,10 +35,16 @@ async function handler(req: Request, { params }: { params: { path: string[] } })
   }
 
   const text = await upstream.text();
-  return new NextResponse(text, {
-    status: upstream.status,
-    headers: { "Content-Type": contentType },
-  });
+  // Forward the headers the browser actually needs to react: throttling hints,
+  // request ids and CORS visibility for the fetch layer.
+  const forwarded: Record<string, string> = { "Content-Type": contentType };
+  for (const name of ["retry-after", "x-ratelimit-limit", "x-ratelimit-remaining",
+                      "x-ratelimit-reset", "x-ratelimit-rule", "x-vault",
+                      "x-stream-limit", "www-authenticate"]) {
+    const value = upstream.headers.get(name);
+    if (value) forwarded[name] = value;
+  }
+  return new NextResponse(text, { status: upstream.status, headers: forwarded });
 }
 
 export const dynamic = "force-dynamic";

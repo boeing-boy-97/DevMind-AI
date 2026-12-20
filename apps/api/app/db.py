@@ -30,6 +30,7 @@ class Project(Base):
     __tablename__ = "projects"
     id = Column(String, primary_key=True, default=_uuid)
     workspace_id = Column(String, ForeignKey("workspaces.id"), nullable=True)
+    owner_id = Column(String, default="", index=True)
     name = Column(String, nullable=False)
     status = Column(String, default="active")
     mode = Column(String, default="build")  # build | engineer
@@ -48,6 +49,7 @@ class Workflow(Base):
     __tablename__ = "workflows"
     id = Column(String, primary_key=True, default=_uuid)
     project_id = Column(String, ForeignKey("projects.id"), nullable=False)
+    owner_id = Column(String, default="", index=True)
     status = Column(String, default="CREATED")
     state = Column(JSON, default=dict)
     created_at = Column(DateTime, server_default=func.now())
@@ -82,6 +84,7 @@ class EngineeringRun(Base):
     __tablename__ = "engineering_runs"
     id = Column(String, primary_key=True, default=_uuid)
     project_id = Column(String, ForeignKey("projects.id"), nullable=True)
+    owner_id = Column(String, default="", index=True)
     repo_url = Column(String, default="")
     objective = Column(Text, default="")
     status = Column(String, default="QUEUED")  # QUEUED|RUNNING|COMPLETED|BLOCKED|FAILED
@@ -96,6 +99,7 @@ class BuildRun(Base):
     __tablename__ = "build_runs"
     id = Column(String, primary_key=True, default=_uuid)
     project_id = Column(String, ForeignKey("projects.id"), nullable=True)
+    owner_id = Column(String, default="", index=True)
     name = Column(String, default="")
     description = Column(Text, default="")
     status = Column(String, default="QUEUED")  # QUEUED|RUNNING|COMPLETED|BLOCKED|FAILED
@@ -112,6 +116,7 @@ class Deployment(Base):
     __tablename__ = "deployments"
     id = Column(String, primary_key=True, default=_uuid)
     build_id = Column(String, ForeignKey("build_runs.id"), nullable=True)
+    owner_id = Column(String, default="", index=True)
     environment = Column(String, default="preview")
     provider = Column(String, default="local")
     status = Column(String, default="pending")  # deployed|failed|blocked|dry_run
@@ -146,6 +151,7 @@ class KnowledgeEntry(Base):
     __tablename__ = "knowledge_entries"
     id = Column(String, primary_key=True, default=_uuid)
     project_id = Column(String, ForeignKey("projects.id"), nullable=True, index=True)
+    owner_id = Column(String, default="", index=True)
     kind = Column(String, default="report", index=True)
     title = Column(String, default="")
     summary = Column(Text, default="")
@@ -154,6 +160,19 @@ class KnowledgeEntry(Base):
     content = Column(JSON, default=dict)
     source_id = Column(String, default="")
     created_at = Column(DateTime, server_default=func.now(), index=True)
+
+
+class SecretRecord(Base):
+    """An encrypted secret. The value is never stored — only ciphertext + key id."""
+    __tablename__ = "secrets"
+    id = Column(String, primary_key=True, default=_uuid)
+    owner_id = Column(String, default="", index=True)
+    name = Column(String, default="", index=True)
+    key_id = Column(String, default="")
+    ciphertext = Column(Text, default="")
+    fingerprint = Column(String, default="")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class AuditLog(Base):
@@ -170,6 +189,26 @@ def get_db():
     db = SessionLocal()
     try: yield db
     finally: db.close()
+
+def ensure_columns():
+    """Additive migration for existing dev databases (SQLite/Postgres).
+
+    `create_all` never alters an existing table, so new tenancy columns would be
+    missing on a database created before this phase. Adding a nullable column is
+    safe and idempotent.
+    """
+    from sqlalchemy import inspect, text
+    inspector = inspect(engine)
+    wanted = {"projects": "owner_id", "workflows": "owner_id", "build_runs": "owner_id",
+              "engineering_runs": "owner_id", "knowledge_entries": "owner_id",
+              "deployments": "owner_id"}
+    with engine.begin() as conn:
+        for table, column in wanted.items():
+            if not inspector.has_table(table):
+                continue
+            existing = {c["name"] for c in inspector.get_columns(table)}
+            if column not in existing:
+                conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {column} VARCHAR DEFAULT \'\''))
 
 def audit(db, action: str, actor: str = "system", workspace_id: str = None):
     db.add(AuditLog(action=action, actor=actor, workspace_id=workspace_id))

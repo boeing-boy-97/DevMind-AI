@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, ScanReport } from "../../lib/api";
 
 const severityColor: Record<string, string> = {
@@ -11,6 +11,11 @@ export default function Security() {
   const [report, setReport] = useState<ScanReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [posture, setPosture] = useState<Awaited<ReturnType<typeof api.systemStatus>> | null>(null);
+
+  useEffect(() => {
+    api.systemStatus().then(setPosture).catch(() => setPosture(null));
+  }, []);
 
   const scan = async () => {
     setBusy(true); setError("");
@@ -23,6 +28,44 @@ export default function Security() {
     <div>
       <h1>Security Center</h1>
       <p className="muted">Deterministic static analysis: committed secrets, injection risks, insecure defaults. Findings are fact-based; the Security Agent adds a remediation plan.</p>
+      {posture && (
+        <div className="card">
+          <h2>Deployment posture</h2>
+          <p className="muted">
+            What this deployment actually enforces right now — the settings below are read
+            from the running process, not from configuration files.
+          </p>
+          <div className="stats">
+            <div><strong>{posture.auth.mode}</strong><span>auth mode</span></div>
+            <div><strong>{posture.auth.strict_isolation ? "strict" : "dev"}</strong><span>tenant isolation</span></div>
+            <div><strong>{posture.vault.configured ? posture.vault.active_key : "off"}</strong><span>secret key</span></div>
+            <div><strong>{posture.limits.blocked}</strong><span>throttled</span></div>
+            <div><strong>{posture.streams.active}/{posture.streams.max_per_identity}</strong><span>live streams</span></div>
+          </div>
+          {posture.vault.rotation_pending && (
+            <p style={{ color: "#d97706" }}>
+              A previous secret key is still configured — run{" "}
+              <code>POST /api/v1/secrets/rotate</code> before retiring it.
+            </p>
+          )}
+          {posture.auth.mode !== "enforced" && (
+            <p style={{ color: "#d97706" }}>
+              Authentication is not enforced on this instance: every caller is treated as the
+              local owner. Set <code>SUPABASE_JWT_SECRET</code> (or <code>SUPABASE_URL</code>)
+              before exposing the API.
+            </p>
+          )}
+          <table>
+            <thead><tr><th>Rate rule</th><th>Requests / minute</th></tr></thead>
+            <tbody>
+              {Object.entries(posture.limits.rules).map(([rule, limit]) => (
+                <tr key={rule}><td>{rule}</td><td>{limit}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <div className="card">
         <label>Path to scan (inside the API host)</label>
         <input value={path} onChange={(e) => setPath(e.target.value)} />
