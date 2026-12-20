@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { api, ScanReport } from "../../lib/api";
 
 const severityColor: Record<string, string> = {
-  critical: "#7f1d1d", high: "#dc2626", medium: "#d97706", low: "#0284c7", info: "#64748b",
+  critical: "#7f1d1d", high: "var(--red)", medium: "var(--amber)", low: "#0284c7", info: "#64748b",
 };
 
 export default function Security() {
@@ -43,13 +43,13 @@ export default function Security() {
             <div><strong>{posture.streams.active}/{posture.streams.max_per_identity}</strong><span>live streams</span></div>
           </div>
           {posture.vault.rotation_pending && (
-            <p style={{ color: "#d97706" }}>
+            <p style={{ color: "var(--amber)" }}>
               A previous secret key is still configured — run{" "}
               <code>POST /api/v1/secrets/rotate</code> before retiring it.
             </p>
           )}
           {posture.auth.mode !== "enforced" && (
-            <p style={{ color: "#d97706" }}>
+            <p style={{ color: "var(--amber)" }}>
               Authentication is not enforced on this instance: every caller is treated as the
               local owner. Set <code>SUPABASE_JWT_SECRET</code> (or <code>SUPABASE_URL</code>)
               before exposing the API.
@@ -70,7 +70,7 @@ export default function Security() {
         <label>Path to scan (inside the API host)</label>
         <input value={path} onChange={(e) => setPath(e.target.value)} />
         <button onClick={scan} disabled={busy}>{busy ? "Scanning…" : "Run security scan"}</button>
-        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+        {error && <p style={{ color: "var(--red)" }}>{error}</p>}
       </div>
 
       {report && (

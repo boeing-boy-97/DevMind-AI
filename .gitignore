@@ -10,3 +10,4 @@ build/
 .devmind-venv/
 artifacts/
 var/
+*.tsbuildinfo
