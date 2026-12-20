@@ -64,10 +64,26 @@ Verified against a real repository: `pallets/itsdangerous` → 40 files analysed
 ## Repo Layout
 See `docs/architecture/SYSTEM_ARCHITECTURE.md` and blueprint §10.
 
+## Mode A — generating new software
+
+```bash
+curl -X POST localhost:8000/api/v1/builds \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Invoice App","description":"Track invoices with login and billing",
+       "features":["auth","crud","tests","docker","ci"],"publish":false}'
+```
+
+Generation is **deterministic and verified**, not free-form: the spec is turned into a real
+FastAPI + Next.js project, then `compileall`, the project's own pytest suite and the security
+scanner must all pass before the build is marked `COMPLETED`. Files are browsable in Build
+Studio with a Monaco editor, and `publish: true` creates a private GitHub repo and pushes.
+
 ## Key endpoints
 
 | Endpoint | Purpose |
 |---|---|
+| `POST /api/v1/builds` | Mode A: generate a project from a description |
+| `GET /api/v1/builds/{id}` · `/files` · `/events` | build status, generated files, live stream |
 | `POST /api/v1/engineering/runs` | Start a Mode-B run (repo → analysis → fixes → PR) |
 | `GET /api/v1/engineering/runs/{id}` | Poll run status, steps and full report |
 | `POST /api/v1/repositories/analyse` | Clone + deterministic repository analysis |

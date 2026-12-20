@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
 import json, uuid
-from app.db import get_db, SessionLocal, Project, Workflow, AgentTask, Repository, Artifact, TestRun, EngineeringRun, audit
+from app.db import get_db, SessionLocal, Project, Workflow, AgentTask, Repository, Artifact, TestRun, EngineeringRun, BuildRun, audit
 from app.auth import get_current_user
 from agents.orchestrator.orchestrator import orchestrator
 from packages.repository_indexer.indexer import analyse_repo
@@ -14,6 +14,7 @@ from packages.quality.security_scanner import scan_path
 from packages.quality.test_runner import run_tests
 from packages.github_client.github_client import GitHubClient, GitHubError, parse_repo_url
 from agents.orchestrator.engineering import pipeline as engineering_pipeline
+from agents.orchestrator.build import build_pipeline, list_project_files
 from agents.debugging.agent import DebuggingAgent
 from packages.contracts.schemas import AgentTask as AgentTaskSchema
 
@@ -398,6 +399,99 @@ def github_open_pr(body: PrIn, user=Depends(get_current_user)):
         return pr.to_dict()
     except GitHubError as exc:
         raise HTTPException(502, str(exc))
+
+
+# --------------------------------------------------------------------------
+# Builds (Mode A): idea → generated project → verified → optional publish
+# --------------------------------------------------------------------------
+class BuildIn(BaseModel):
+    name: str
+    description: str = ""
+    project_id: Optional[str] = None
+    features: Optional[list[str]] = None
+    resources: Optional[list[str]] = None
+    publish: bool = False
+
+
+def _run_build(build_id: str, project_id: str, name: str, description: str,
+               features, resources, publish: bool):
+    db = SessionLocal()
+    try:
+        run = db.query(BuildRun).filter(BuildRun.id == build_id).first()
+        if not run:
+            return
+        run.status = "RUNNING"
+        db.commit()
+        result = build_pipeline.run(project_id, name, description, features, resources,
+                                    publish=publish, channel=build_id)
+        run.status = result["status"]
+        run.report = result
+        run.spec = result.get("spec", {})
+        run.path = result.get("path", "")
+        run.repo_url = (result.get("repository") or {}).get("html_url", "")
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.exception("build %s crashed", build_id)
+        run = db.query(BuildRun).filter(BuildRun.id == build_id).first()
+        if run:
+            run.status = "FAILED"
+            run.report = {"error": str(exc)}
+            db.commit()
+    finally:
+        db.close()
+
+
+@router.post("/builds")
+def create_build(body: BuildIn, background: BackgroundTasks, db: Session = Depends(get_db),
+                 user=Depends(get_current_user)):
+    if not body.name.strip():
+        raise HTTPException(400, "name is required")
+    if body.project_id and not db.query(Project).filter(Project.id == body.project_id).first():
+        raise HTTPException(404, "Project not found")
+    run = BuildRun(project_id=body.project_id, name=body.name, description=body.description,
+                   status="QUEUED")
+    db.add(run); db.commit(); db.refresh(run)
+    audit(db, "build.create", user["email"])
+    background.add_task(_run_build, run.id, body.project_id or "", body.name, body.description,
+                        body.features, body.resources, body.publish)
+    return {"id": run.id, "status": run.status, "name": run.name}
+
+
+@router.get("/builds")
+def list_builds(limit: int = 20, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    rows = db.query(BuildRun).order_by(BuildRun.created_at.desc()).limit(limit).all()
+    return [{"id": r.id, "name": r.name, "status": r.status, "repo_url": r.repo_url,
+             "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
+
+
+@router.get("/builds/{bid}")
+def get_build(bid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    run = db.query(BuildRun).filter(BuildRun.id == bid).first()
+    if not run:
+        raise HTTPException(404, "Build not found")
+    return {"id": run.id, "name": run.name, "status": run.status, "spec": run.spec,
+            "path": run.path, "repo_url": run.repo_url, "report": run.report or {}}
+
+
+@router.get("/builds/{bid}/events")
+async def build_events(bid: str, user=Depends(get_current_user)):
+    return StreamingResponse(_sse(bus.stream(bid)), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
+
+
+@router.get("/builds/{bid}/files")
+def build_files(bid: str, path: Optional[str] = None, db: Session = Depends(get_db),
+                user=Depends(get_current_user)):
+    run = db.query(BuildRun).filter(BuildRun.id == bid).first()
+    if not run:
+        raise HTTPException(404, "Build not found")
+    files = list_project_files(run.path or "")
+    if path:
+        for entry in files:
+            if entry["path"] == path:
+                return entry
+        raise HTTPException(404, "File not found")
+    return {"path": run.path, "count": len(files), "files": files}
 
 
 @router.post("/deployments")

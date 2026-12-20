@@ -49,9 +49,12 @@ export type EngineeringRun = {
 export type StreamEvent = { type: string; [key: string]: any };
 
 /** Subscribe to a run's live activity stream (SSE). Returns an unsubscribe function. */
-export function streamEvents(channel: string, onEvent: (e: StreamEvent) => void, kind: "engineering" | "workflow" = "engineering") {
+export function streamEvents(channel: string, onEvent: (e: StreamEvent) => void,
+                            kind: "engineering" | "workflow" | "build" = "engineering") {
   const url = kind === "engineering"
     ? `${BASE}/engineering/runs/${channel}/events`
+    : kind === "build"
+    ? `${BASE}/builds/${channel}/events`
     : `${BASE}/workflows/${channel}/events`;
   const source = new EventSource(url);
   source.onmessage = (message) => {
@@ -90,6 +93,11 @@ export const api = {
     }),
   engineeringRuns: () => req<{ id: string; status: string; repo_url: string; objective: string; pr_url: string }[]>("/engineering/runs"),
   engineeringRun: (id: string) => req<EngineeringRun>(`/engineering/runs/${id}`),
+  startBuild: (body: { name: string; description?: string; features?: string[]; resources?: string[]; publish?: boolean; project_id?: string }) =>
+    req<{ id: string; status: string; name: string }>("/builds", { method: "POST", body: JSON.stringify(body) }),
+  builds: () => req<{ id: string; name: string; status: string; repo_url: string }[]>("/builds"),
+  build: (id: string) => req<any>(`/builds/${id}`),
+  buildFiles: (id: string) => req<{ count: number; files: { path: string; content: string; language: string; size: number }[] }>(`/builds/${id}/files`),
   deploy: (environment: string) => req("/deployments", { method: "POST", body: JSON.stringify({ environment }) }),
   usage: () => req<{ cost_usd: number; calls: number; plan: string }>("/billing/usage"),
 };

@@ -75,3 +75,38 @@ def test_workflow_lifecycle_is_async_and_streams():
     with c.stream("GET", f"/api/v1/workflows/{wid}/events") as response:
         body = "".join(response.iter_text())
     assert "workflow.completed" in body or "workflow.failed" in body
+
+
+def test_build_lifecycle_generates_project():
+    import time as _t
+
+    created = c.post("/api/v1/builds", json={
+        "name": "API Build Demo",
+        "description": "Track tasks with login",
+        "features": ["crud", "tests"],
+        "resources": ["task"],
+    }).json()
+    assert created["status"] == "QUEUED"
+    bid = created["id"]
+
+    for _ in range(120):
+        build = c.get(f"/api/v1/builds/{bid}").json()
+        if build["status"] not in ("QUEUED", "RUNNING"):
+            break
+        _t.sleep(0.2)
+
+    assert build["status"] == "COMPLETED", build.get("report", {}).get("errors")
+    report = build["report"]
+    assert report["verification"]["tests"]["passed"] > 0
+    assert report["verification"]["tests"]["failed"] == 0
+
+    files = c.get(f"/api/v1/builds/{bid}/files").json()
+    paths = {f["path"] for f in files["files"]}
+    assert "backend/app/main.py" in paths and "README.md" in paths
+
+    single = c.get(f"/api/v1/builds/{bid}/files", params={"path": "backend/app/main.py"}).json()
+    assert "FastAPI" in single["content"]
+
+    assert c.get(f"/api/v1/builds/{bid}/files", params={"path": "nope.py"}).status_code == 404
+    assert c.get("/api/v1/builds/does-not-exist").status_code == 404
+    assert c.post("/api/v1/builds", json={"name": "  "}).status_code == 400

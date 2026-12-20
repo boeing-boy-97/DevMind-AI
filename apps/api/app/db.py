@@ -90,6 +90,22 @@ class EngineeringRun(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class BuildRun(Base):
+    """A Mode-A run: generate a new project from scratch and verify it."""
+    __tablename__ = "build_runs"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=True)
+    name = Column(String, default="")
+    description = Column(Text, default="")
+    status = Column(String, default="QUEUED")  # QUEUED|RUNNING|COMPLETED|BLOCKED|FAILED
+    path = Column(String, default="")
+    spec = Column(JSON, default=dict)
+    report = Column(JSON, default=dict)
+    repo_url = Column(String, default="")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id = Column(String, primary_key=True, default=_uuid)
