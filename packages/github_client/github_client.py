@@ -137,6 +137,23 @@ class GitHubClient:
         return PullRequest(number=data["number"], url=data["html_url"], title=data["title"],
                            head=head, base=base, state=data.get("state", "open"), simulated=False)
 
+    def create_repo(self, name: str, description: str = "", private: bool = True) -> dict:
+        """Create a repository for the authenticated user (user or org inferred)."""
+        if not self.live:
+            return {"full_name": f"simulated/{name}", "html_url": f"https://github.com/simulated/{name}",
+                    "simulated": True, "private": private}
+        me = self._request("GET", "/user")
+        owner = me.get("login")
+        if me.get("type") == "Organization":
+            data = self._request("POST", f"/orgs/{owner}/repos",
+                                 json={"name": name, "description": description, "private": private})
+        else:
+            data = self._request("POST", "/user/repos",
+                                 json={"name": name, "description": description, "private": private})
+        return {"full_name": data.get("full_name"), "html_url": data.get("html_url"),
+                "simulated": False, "private": data.get("private", private),
+                "clone_url": data.get("clone_url")}
+
     def post_issue_comment(self, owner: str, repo: str, number: int, body: str) -> dict:
         if not self.live:
             return {"simulated": True, "id": 0}

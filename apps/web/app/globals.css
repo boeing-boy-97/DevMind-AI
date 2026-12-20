@@ -27,3 +27,12 @@ pre{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding
 details{margin-top:10px}summary{cursor:pointer;color:#93c5fd;font-size:13px}
 h1{font-size:26px;margin:0 0 6px}h2{font-size:18px;margin:0 0 10px}
 a{color:#60a5fa}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.chip{background:#0f172a;border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:999px;font-size:12px;font-weight:500}
+.chip.on{background:#1e3a5f;border-color:#3b82f6;color:#bfdbfe}
+.explorer{display:grid;grid-template-columns:260px 1fr;gap:16px;align-items:start}
+.filetree{list-style:none;margin:0;padding:0;max-height:520px;overflow:auto;border:1px solid var(--border);border-radius:10px}
+.filetree .file{background:transparent;color:var(--text);text-align:left;width:100%;padding:7px 10px;font-size:12px;font-weight:400;border-bottom:1px solid #0f172a;border-radius:0}
+.filetree .file.on{background:#1e3a5f;color:#bfdbfe}
+.editor{border:1px solid var(--border);border-radius:10px;overflow:hidden;background:#0f172a}
+@media (max-width:900px){.explorer{grid-template-columns:1fr}}

@@ -84,3 +84,30 @@ data: {}
 `{"repo_url","objective","open_pr","implement": true}` runs one Coding-Agent pass that proposes
 patches for the objective; if a previously green suite regresses, the change is **reverted**
 (`patch.reverted` event) instead of being shipped.
+
+
+## Builds (Mode A)
+
+### `POST /api/v1/builds`
+```json
+{"name": "Invoice App", "description": "Track invoices with login",
+ "features": ["auth","crud","tests","docker"], "resources": ["invoice"],
+ "project_id": "optional-uuid", "publish": false}
+```
+→ `{"id": "...", "status": "QUEUED", "name": "Invoice App"}` (runs in the background)
+
+### `GET /api/v1/builds/{id}`
+```json
+{"id": "...", "status": "COMPLETED | BLOCKED | FAILED | RUNNING",
+ "spec": {"name": "Invoice App", "features": ["auth"], "resources": ["invoice"], "slug": "invoice-app"},
+ "path": "var/builds/build_ab12", "repo_url": "",
+ "report": {"steps": [...], "verification": {"tests": {...}, "security": {...}},
+            "files": ["backend/app/main.py", "..."], "report": "one-line summary"}}
+```
+
+### `GET /api/v1/builds/{id}/files` · `?path=…`
+Returns the generated file tree with contents (`path`, `size`, `language`) for the editor.
+`404` for unknown builds or files, `400` when `name` is blank.
+
+### `GET /api/v1/builds/{id}/events`
+`text/event-stream` — `build.started`, `step`, `build.completed|blocked|failed`, then `event: done`.
