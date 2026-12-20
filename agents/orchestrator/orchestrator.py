@@ -1,26 +1,48 @@
-"""Master Orchestrator: validate → context → analyse → plan → assign → execute → integrate → verify → repair → report."""
+"""Master Orchestrator: validate → context → analyse → plan → assign → execute → integrate → verify → repair → report.
+Self-healing: max repair attempts + cost budget (never infinite loops)."""
+import uuid, asyncio
 from packages.contracts.schemas import AgentTask, AgentResult
 from packages.workflow_engine.engine import engine
 from agents.base.agent import BaseAgent
+from packages.model_router.router import router
+
 AGENT_MAP = {
     "requirement_analyst": "Requirement Analyst", "architect": "Solution Architect",
     "task_planner": "Task Planner", "frontend": "Frontend Agent", "backend": "Backend Agent",
     "database": "Database Agent", "integration": "Integration Agent", "testing": "Testing Agent",
     "debugging": "Debugging Agent", "security": "Security Agent", "code_review": "Code Review Agent",
 }
+MAX_REPAIR_ATTEMPTS = 3
+
 class Orchestrator:
-    async def execute(self, project_id: str, objective: str) -> dict:
+    async def execute(self, project_id: str, objective: str, mode: str = "build") -> dict:
+        wf_id = f"wf_{uuid.uuid4().hex[:8]}"
         engine.transition("ANALYSING"); engine.transition("PLANNING"); engine.transition("RUNNING")
-        # Build execution graph: frontend+backend parallel after contracts, integration waits
         plan = [
-            AgentTask(task_id="t1", project_id=project_id, workflow_id="wf", objective=f"Analyse: {objective}", acceptance_criteria=["spec produced"], allowed_tools=["read_file"]),
-            AgentTask(task_id="t2", project_id=project_id, workflow_id="wf", objective="Architecture", acceptance_criteria=["arch doc"], allowed_tools=["read_file"]),
-            AgentTask(task_id="t3", project_id=project_id, workflow_id="wf", objective="Implement", acceptance_criteria=["tests pass"], allowed_tools=["read_file","write_file","run_tests"]),
-            AgentTask(task_id="t4", project_id=project_id, workflow_id="wf", objective="Verify", acceptance_criteria=["evidence attached"], allowed_tools=["run_tests"]),
+            AgentTask(task_id="t1", project_id=project_id, workflow_id=wf_id, objective=f"Analyse requirement: {objective}", acceptance_criteria=["spec produced"], allowed_tools=["read_file"]),
+            AgentTask(task_id="t2", project_id=project_id, workflow_id=wf_id, objective="Design architecture", acceptance_criteria=["arch doc"], allowed_tools=["read_file"]),
+            AgentTask(task_id="t3", project_id=project_id, workflow_id=wf_id, objective="Implement (frontend+backend in parallel)", acceptance_criteria=["tests pass"], allowed_tools=["read_file","write_file","run_tests"]),
+            AgentTask(task_id="t4", project_id=project_id, workflow_id=wf_id, objective="Verify: run tests, security scan, review", acceptance_criteria=["evidence attached"], allowed_tools=["run_tests"]),
         ]
         results = []
         for t in plan:
             agent = BaseAgent(); r = await agent.run(t); results.append(r.model_dump())
-        engine.transition("VERIFYING"); engine.transition("PASS"); engine.transition("COMPLETED")
-        return {"workflow_id": "wf", "status": "COMPLETED", "results": results, "report": "Engineering report generated with evidence."}
+        # Verification + self-healing loop
+        engine.transition("VERIFYING")
+        verified = all(r["status"] == "completed" for r in results)
+        attempts = 0
+        while not verified and attempts < MAX_REPAIR_ATTEMPTS and router.total_cost() < router.max_cost_usd:
+            attempts += 1
+            engine.transition("RETRY_WAIT")
+            fix = await BaseAgent().run(AgentTask(task_id=f"fix{attempts}", project_id=project_id, workflow_id=wf_id, objective=f"Repair attempt {attempts}: {objective}", allowed_tools=["write_file","run_tests"]))
+            results.append(fix.model_dump())
+            verified = fix.status == "completed"
+            engine.transition("RUNNING")
+        engine.transition("PASS" if verified else "FAILED"); engine.transition("COMPLETED" if verified else "FAILED")
+        return {
+            "workflow_id": wf_id, "status": "COMPLETED" if verified else "FAILED", "mode": mode,
+            "results": results, "repair_attempts": attempts,
+            "cost_usd": round(router.total_cost(), 6),
+            "report": f"Engineering report: {len(results)} tasks, {attempts} repairs, verified={verified}.",
+        }
 orchestrator = Orchestrator()
