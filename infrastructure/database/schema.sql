@@ -1,0 +1,22 @@
+-- DevMind AI PostgreSQL schema (Supabase-compatible)
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email TEXT UNIQUE NOT NULL, name TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS workspaces (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), owner_id UUID REFERENCES users(id), name TEXT NOT NULL, plan TEXT DEFAULT 'free', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS workspace_members (workspace_id UUID REFERENCES workspaces(id) ON DELETE CASCADE, user_id UUID REFERENCES users(id) ON DELETE CASCADE, role TEXT DEFAULT 'member', PRIMARY KEY (workspace_id, user_id));
+CREATE TABLE IF NOT EXISTS projects (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), workspace_id UUID REFERENCES workspaces(id) ON DELETE CASCADE, name TEXT NOT NULL, status TEXT DEFAULT 'active', mode TEXT DEFAULT 'build', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS repositories (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id) ON DELETE CASCADE, provider TEXT DEFAULT 'github', repo_url TEXT, analysis JSONB DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS agents (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name TEXT UNIQUE NOT NULL, role TEXT, configuration JSONB DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS workflows (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id) ON DELETE CASCADE, status TEXT DEFAULT 'CREATED', state JSONB DEFAULT '{}', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS agent_tasks (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), workflow_id UUID REFERENCES workflows(id) ON DELETE CASCADE, agent_id UUID REFERENCES agents(id), status TEXT DEFAULT 'QUEUED', objective TEXT, acceptance_criteria JSONB DEFAULT '[]', context_refs JSONB DEFAULT '[]', allowed_tools JSONB DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS task_dependencies (task_id UUID REFERENCES agent_tasks(id) ON DELETE CASCADE, depends_on_task_id UUID REFERENCES agent_tasks(id) ON DELETE CASCADE, PRIMARY KEY (task_id, depends_on_task_id));
+CREATE TABLE IF NOT EXISTS agent_messages (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), workflow_id UUID REFERENCES workflows(id), sender TEXT, receiver TEXT, message_type TEXT, payload JSONB DEFAULT '{}', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS tool_executions (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), task_id UUID REFERENCES agent_tasks(id), tool_name TEXT, result JSONB DEFAULT '{}', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS artifacts (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id), type TEXT, storage_path TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS test_runs (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id), status TEXT, report JSONB DEFAULT '{}', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS bug_reports (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id), severity TEXT, status TEXT, details JSONB DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS security_findings (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id), severity TEXT, details JSONB DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS deployments (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), project_id UUID REFERENCES projects(id), environment TEXT, status TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS audit_logs (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), workspace_id UUID REFERENCES workspaces(id), actor TEXT, action TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS idx_workflows_project ON workflows(project_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_workflow ON agent_tasks(workflow_id);
+CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects(workspace_id);

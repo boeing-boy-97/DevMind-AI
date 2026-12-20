@@ -1,0 +1,1 @@
+export default function Page(){ return (<div><h1>login</h1><div className="card"><p>Module placeholder — wired to /api/v1/login endpoints. See docs/product/UI_DESIGN.md for full spec.</p></div></div>); }

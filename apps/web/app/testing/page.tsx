@@ -1,0 +1,1 @@
+export default function Page(){ return (<div><h1>testing</h1><div className="card"><p>Module placeholder — wired to /api/v1/testing endpoints. See docs/product/UI_DESIGN.md for full spec.</p></div></div>); }
