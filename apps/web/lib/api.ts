@@ -1,17 +1,75 @@
 const BASE = "/api/v1";
-async function req(path: string, opts: RequestInit = {}) {
-  const r = await fetch(BASE + path, { headers: { "Content-Type": "application/json" }, ...opts });
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
 }
+
+async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
+  const r = await fetch(BASE + path, {
+    headers: { "Content-Type": "application/json" },
+    cache: "no-store",
+    ...opts,
+  });
+  const text = await r.text();
+  if (!r.ok) throw new ApiError(text || `Request failed (${r.status})`, r.status);
+  return text ? JSON.parse(text) : ({} as T);
+}
+
+export type Project = { id: string; name: string; mode: string; status: string; description: string };
+export type Finding = { rule: string; severity: string; title: string; file: string; line: number; evidence: string; remediation: string };
+export type Analysis = {
+  file_count: number; loc: number; summary: string; primary_language: string;
+  frameworks: string[]; dependencies: string[]; routes: { method: string; path: string; file: string }[];
+  tests: { frameworks: string[]; has_tests: boolean; python_test_files: number; js_test_files: number };
+  risk_signals: { code: string; severity: string; message: string; file: string; hits: number }[];
+};
+export type ScanReport = {
+  files_scanned: number; findings: Finding[]; counts: Record<string, number>;
+  score: number; grade: string; passed: boolean; summary: string;
+};
+export type TestReport = {
+  ran: boolean; ok?: boolean; passed: number; failed: number; errors: number;
+  framework?: string; command?: string; failures: { test: string; message: string; location: string }[];
+  output_tail?: string; bootstrap?: { ecosystem: string; ok: boolean };
+};
+export type EngineeringRun = {
+  id: string; status: string; repo_url: string; objective: string; pr_url: string;
+  report: {
+    status?: string; report?: string; steps?: { step: string; status: string; detail: string }[];
+    analysis?: Analysis; verification?: { tests: TestReport; security: ScanReport };
+    changed_files?: string[]; pull_request?: { url: string; number: number; simulated: boolean };
+    repair_attempts?: number; cost_usd?: number; duration_ms?: number; errors?: string[];
+  };
+};
+
 export const api = {
-  projects: () => req("/projects"),
-  createProject: (name: string, mode = "build") => req("/projects", { method: "POST", body: JSON.stringify({ name, mode }) }),
-  agents: () => req("/agents"),
-  runWorkflow: (project_id: string, objective: string, mode = "build") => req("/workflows", { method: "POST", body: JSON.stringify({ project_id, objective, mode }) }),
-  connectRepo: (project_id: string, repo_url: string) => req("/repositories/connect", { method: "POST", body: JSON.stringify({ project_id, repo_url }) }),
-  runTests: (project_id: string) => req("/testing/run", { method: "POST", body: JSON.stringify({ project_id }) }),
-  debug: (error: string) => req("/debugging/analyse", { method: "POST", body: JSON.stringify({ error }) }),
+  projects: () => req<Project[]>("/projects"),
+  createProject: (name: string, mode = "build") =>
+    req<Project>("/projects", { method: "POST", body: JSON.stringify({ name, mode }) }),
+  agents: () => req<any[]>("/agents"),
+  runWorkflow: (project_id: string, objective: string, mode = "build") =>
+    req("/workflows", { method: "POST", body: JSON.stringify({ project_id, objective, mode }) }),
+  connectRepo: (project_id: string, repo_url: string) =>
+    req("/repositories/connect", { method: "POST", body: JSON.stringify({ project_id, repo_url }) }),
+  analyseRepo: (repo_url: string, project_id?: string) =>
+    req<Analysis>("/repositories/analyse", { method: "POST", body: JSON.stringify({ repo_url, project_id }) }),
+  runTests: (body: { project_id?: string; repo_url?: string; path?: string }) =>
+    req<TestReport>("/testing/run", { method: "POST", body: JSON.stringify(body) }),
+  debug: (error: string, path?: string) =>
+    req("/debugging/analyse", { method: "POST", body: JSON.stringify({ error, path }) }),
+  securityScan: (body: { path?: string; repo_url?: string } = {}) =>
+    req<ScanReport>("/security/scan", { method: "POST", body: JSON.stringify(body) }),
+  startEngineeringRun: (repo_url: string, objective: string, opts: { project_id?: string; open_pr?: boolean } = {}) =>
+    req<{ id: string; status: string }>("/engineering/runs", {
+      method: "POST",
+      body: JSON.stringify({ repo_url, objective, open_pr: opts.open_pr ?? true, project_id: opts.project_id }),
+    }),
+  engineeringRuns: () => req<{ id: string; status: string; repo_url: string; objective: string; pr_url: string }[]>("/engineering/runs"),
+  engineeringRun: (id: string) => req<EngineeringRun>(`/engineering/runs/${id}`),
   deploy: (environment: string) => req("/deployments", { method: "POST", body: JSON.stringify({ environment }) }),
-  usage: () => req("/billing/usage"),
+  usage: () => req<{ cost_usd: number; calls: number; plan: string }>("/billing/usage"),
 };

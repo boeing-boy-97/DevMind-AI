@@ -7,3 +7,6 @@ dist/
 build/
 .env
 *.db
+.devmind-venv/
+artifacts/
+var/
