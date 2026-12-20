@@ -1,0 +1,96 @@
+"""Database layer: SQLAlchemy models, Postgres (Supabase) with SQLite fallback for dev/tests."""
+import os, uuid
+from sqlalchemy import create_engine, Column, String, Text, JSON, DateTime, ForeignKey
+from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.sql import func
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./devmind.db")
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+def _uuid(): return str(uuid.uuid4())
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(String, primary_key=True, default=_uuid)
+    email = Column(String, unique=True, nullable=False)
+    name = Column(String, default="")
+    created_at = Column(DateTime, server_default=func.now())
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+    id = Column(String, primary_key=True, default=_uuid)
+    owner_id = Column(String, ForeignKey("users.id"), nullable=True)
+    name = Column(String, nullable=False)
+    plan = Column(String, default="free")
+
+class Project(Base):
+    __tablename__ = "projects"
+    id = Column(String, primary_key=True, default=_uuid)
+    workspace_id = Column(String, ForeignKey("workspaces.id"), nullable=True)
+    name = Column(String, nullable=False)
+    status = Column(String, default="active")
+    mode = Column(String, default="build")  # build | engineer
+    description = Column(Text, default="")
+    created_at = Column(DateTime, server_default=func.now())
+
+class Repository(Base):
+    __tablename__ = "repositories"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=False)
+    provider = Column(String, default="github")
+    repo_url = Column(String, default="")
+    analysis = Column(JSON, default=dict)
+
+class Workflow(Base):
+    __tablename__ = "workflows"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=False)
+    status = Column(String, default="CREATED")
+    state = Column(JSON, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
+
+class AgentTask(Base):
+    __tablename__ = "agent_tasks"
+    id = Column(String, primary_key=True, default=_uuid)
+    workflow_id = Column(String, ForeignKey("workflows.id"), nullable=False)
+    agent_id = Column(String, nullable=True)
+    status = Column(String, default="QUEUED")
+    objective = Column(Text, default="")
+    acceptance_criteria = Column(JSON, default=list)
+    result = Column(JSON, default=dict)
+
+class Artifact(Base):
+    __tablename__ = "artifacts"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=True)
+    type = Column(String, default="report")
+    storage_path = Column(String, default="")
+    content = Column(JSON, default=dict)
+
+class TestRun(Base):
+    __tablename__ = "test_runs"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=True)
+    status = Column(String, default="queued")
+    report = Column(JSON, default=dict)
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id = Column(String, primary_key=True, default=_uuid)
+    workspace_id = Column(String, nullable=True)
+    actor = Column(String, default="system")
+    action = Column(String, default="")
+    created_at = Column(DateTime, server_default=func.now())
+
+Base.metadata.create_all(bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try: yield db
+    finally: db.close()
+
+def audit(db, action: str, actor: str = "system", workspace_id: str = None):
+    db.add(AuditLog(action=action, actor=actor, workspace_id=workspace_id))
+    db.commit()
