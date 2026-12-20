@@ -1,15 +1,15 @@
 import asyncio, logging, os, tempfile, shutil
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
-import json, uuid
+import json, os, re, uuid
 from app.db import (get_db, SessionLocal, Project, Workflow, AgentTask, Repository,
                     Artifact, TestRun, EngineeringRun, BuildRun, Deployment, ModelCall,
-                    KnowledgeEntry, audit)
-from app.auth import get_current_user
+                    KnowledgeEntry, SecretRecord, audit)
+from app.auth import get_current_user, require_role, tenant_id
 from agents.orchestrator.orchestrator import orchestrator
 from packages.repository_indexer.indexer import analyse_repo
 from packages.event_system.events import bus
@@ -23,6 +23,9 @@ from packages.deploy.service import deploy_project
 from packages.knowledge.store import KINDS, build_body, search, summarize_run
 from agents.debugging.agent import DebuggingAgent
 from packages.contracts.schemas import AgentTask as AgentTaskSchema
+from packages.security.ratelimit import ConcurrencyLimiter
+from packages.security.tokens import auth_mode
+from packages.secrets.vault import DecryptionError, SecretVault, VaultError, VaultUnavailable
 
 log = logging.getLogger("devmind.routes")
 
@@ -33,17 +36,53 @@ _SSE_HEADERS = {
 }
 
 
-async def _sse(source):
-    """Serialise an async event stream to SSE frames, emitting a final done frame."""
+HEARTBEAT_S = float(os.getenv("DEVMIND_SSE_HEARTBEAT_S", "15"))
+MAX_STREAMS_PER_USER = int(os.getenv("DEVMIND_MAX_STREAMS", "4"))
+stream_limiter = ConcurrencyLimiter(max_per_key=MAX_STREAMS_PER_USER)
+
+
+async def _sse(source, heartbeat_s: float = HEARTBEAT_S):
+    """Serialise an async event stream to SSE frames.
+
+    Emits a comment heartbeat while idle so proxies do not silently drop a quiet
+    stream, and always ends with an explicit `done` frame.
+    """
+    agen = source.__aiter__()
     try:
-        async for event in source:
+        while True:
+            try:
+                event = await asyncio.wait_for(agen.__anext__(), timeout=heartbeat_s)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+                continue
             yield f"data: {json.dumps(event, default=str)}\n\n"
+    except StopAsyncIteration:
+        pass
     except asyncio.CancelledError:  # client disconnected
         raise
     except Exception as exc:  # noqa: BLE001
         yield f"data: {json.dumps({'type': 'stream.error', 'detail': str(exc)})}\n\n"
     finally:
         yield "event: done\ndata: {}\n\n"
+
+
+def _stream(user: dict, source):
+    """Open an SSE stream, refusing to leak unbounded connections per identity."""
+    identity = str(user.get("id") or "anonymous")
+    if not stream_limiter.acquire(identity):
+        raise HTTPException(429, "too many open streams",
+                            headers={"Retry-After": "5",
+                                     "X-Stream-Limit": str(MAX_STREAMS_PER_USER)})
+
+    async def guarded():
+        try:
+            async for frame in _sse(source):
+                yield frame
+        finally:
+            stream_limiter.release(identity)
+
+    return StreamingResponse(guarded(), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
 
 router = APIRouter()
 AGENTS = [
@@ -66,28 +105,84 @@ class ProjectIn(BaseModel):
     name: str; workspace_id: Optional[str] = None; mode: str = "build"; description: str = ""
 class WorkflowIn(BaseModel):
     project_id: str; objective: str; mode: str = "build"
+class SecretIn(BaseModel):
+    name: str; value: str
 class RepoIn(BaseModel):
     project_id: str; repo_url: str; provider: str = "github"
 
 def _p(p: Project): return {"id": p.id, "name": p.name, "status": p.status, "mode": p.mode, "description": p.description, "workspace_id": p.workspace_id}
 
+
+# ---------------------------------------------------------------------------
+# Tenancy: every owned row is filtered by the caller
+# ---------------------------------------------------------------------------
+def _strict_isolation() -> bool:
+    """Strict by default whenever authentication is enforced.
+
+    Dev/demo mode keeps legacy ownerless rows visible so existing data does not
+    vanish; a real tenant never sees another tenant's rows.
+    """
+    flag = os.getenv("DEVMIND_STRICT_ISOLATION")
+    if flag:
+        return flag.strip().lower() in ("1", "true", "yes", "on")
+    return auth_mode() == "enforced"
+
+
+PLAN_QUOTAS = {"free": 0.0, "starter": 5.0, "pro": 25.0, "advanced": 80.0, "team": 200.0}
+
+
+def _owner(user: dict) -> str:
+    return str(user.get("id") or "")
+
+
+def _visible(query, model, user: dict):
+    owner = _owner(user)
+    if _strict_isolation():
+        return query.filter(model.owner_id == owner)
+    return query.filter(or_(model.owner_id == owner, model.owner_id == ""))
+
+
+def _get_owned(db: Session, model, row_id: str, user: dict, label: str):
+    row = _visible(db.query(model).filter(model.id == row_id), model, user).first()
+    if not row:
+        raise HTTPException(404, f"{label} not found")
+    return row
+
+
+def _require_stream_access(db: Session, model, row_id: str, user: dict, label: str) -> None:
+    """Streams are readable by their owner.
+
+    A channel that was never persisted (ad-hoc/adapter streams) has no rows to leak,
+    so it is allowed; anything stored in the database is ownership-checked first.
+    """
+    row = db.query(model).filter(model.id == row_id).first()
+    if row is None:
+        return
+    _get_owned(db, model, row_id, user, label)
+
+
+def _project_or_404(db: Session, project_id: str | None, user: dict) -> Project | None:
+    if not project_id:
+        return None
+    return _get_owned(db, Project, project_id, user, "Project")
+
 @router.get("/projects")
 def list_projects(skip: int = 0, limit: int = 50, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    rows = db.query(Project).offset(skip).limit(limit).all()
+    rows = _visible(db.query(Project), Project, user).order_by(
+        Project.created_at.desc()).offset(skip).limit(min(limit, 200)).all()
     return [_p(p) for p in rows]
 
 @router.post("/projects")
 def create_project(p: ProjectIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    proj = Project(name=p.name, workspace_id=p.workspace_id, mode=p.mode, description=p.description)
+    proj = Project(name=p.name, workspace_id=p.workspace_id or tenant_id(user),
+                   owner_id=_owner(user), mode=p.mode, description=p.description)
     db.add(proj); db.commit(); db.refresh(proj)
     audit(db, "project.create", user["email"], p.workspace_id)
     return _p(proj)
 
 @router.get("/projects/{pid}")
 def get_project(pid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    p = db.query(Project).filter(Project.id == pid).first()
-    if not p: raise HTTPException(404, "Project not found")
-    return _p(p)
+    return _p(_get_owned(db, Project, pid, user, "Project"))
 
 @router.get("/agents")
 def list_agents(user=Depends(get_current_user)): return AGENTS
@@ -137,11 +232,9 @@ def _run_workflow(wid: str, project_id: str, objective: str, mode: str):
 @router.post("/workflows")
 def create_workflow(w: WorkflowIn, background: BackgroundTasks, db: Session = Depends(get_db),
                     user=Depends(get_current_user)):
-    proj = db.query(Project).filter(Project.id == w.project_id).first()
-    if not proj:
-        raise HTTPException(404, "Project not found")
+    _project_or_404(db, w.project_id, user)
     wid = f"wf_{uuid.uuid4().hex[:8]}"
-    db.add(Workflow(id=wid, project_id=w.project_id, status="QUEUED",
+    db.add(Workflow(id=wid, project_id=w.project_id, owner_id=_owner(user), status="QUEUED",
                     state={"objective": w.objective, "mode": w.mode}))
     db.commit()
     audit(db, "workflow.create", user["email"])
@@ -151,34 +244,35 @@ def create_workflow(w: WorkflowIn, background: BackgroundTasks, db: Session = De
 
 @router.get("/workflows/{wid}")
 def get_workflow(wid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    wf = db.query(Workflow).filter(Workflow.id == wid).first()
-    if not wf: raise HTTPException(404, "Workflow not found")
+    wf = _get_owned(db, Workflow, wid, user, "Workflow")
     return {"id": wf.id, "project_id": wf.project_id, "status": wf.status, "state": wf.state}
 
 @router.post("/workflows/{wid}/cancel")
 def cancel_workflow(wid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    wf = db.query(Workflow).filter(Workflow.id == wid).first()
-    if wf: wf.status = "CANCELLED"; db.commit()
+    wf = _get_owned(db, Workflow, wid, user, "Workflow")
+    wf.status = "CANCELLED"; db.commit()
     audit(db, "workflow.cancel", user["email"])
     return {"cancelled": wid}
 
 @router.get("/workflows/{wid}/events")
-async def workflow_events(wid: str, user=Depends(get_current_user)):
+async def workflow_events(wid: str, db: Session = Depends(get_db),
+                          user=Depends(get_current_user)):
     """Server-sent events for a workflow: full replay, then live."""
-    return StreamingResponse(_sse(bus.stream(wid)), media_type="text/event-stream",
-                             headers=_SSE_HEADERS)
+    _require_stream_access(db, Workflow, wid, user, "Workflow")
+    return _stream(user, bus.stream(wid))
 
 
 @router.get("/engineering/runs/{rid}/events")
-async def engineering_events(rid: str, user=Depends(get_current_user)):
+async def engineering_events(rid: str, db: Session = Depends(get_db),
+                             user=Depends(get_current_user)):
     """Live agent activity for an engineering run."""
-    return StreamingResponse(_sse(bus.stream(rid)), media_type="text/event-stream",
-                             headers=_SSE_HEADERS)
+    _require_stream_access(db, EngineeringRun, rid, user, "Engineering run")
+    return _stream(user, bus.stream(rid))
 
 
 @router.post("/repositories/connect")
 def connect_repo(r: RepoIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    proj = db.query(Project).filter(Project.id == r.project_id).first()
+    proj = _project_or_404(db, r.project_id, user)
     if not proj: raise HTTPException(404, "Project not found")
     repo = Repository(project_id=r.project_id, repo_url=r.repo_url, provider=r.provider,
                       analysis={"status": "connected", "language": "detected-on-clone"})
@@ -356,11 +450,10 @@ def _run_engineering(run_id: str, project_id: str, repo_url: str, objective: str
 @router.post("/engineering/runs")
 def create_engineering_run(body: EngineeringIn, background: BackgroundTasks,
                            db: Session = Depends(get_db), user=Depends(get_current_user)):
-    if body.project_id and not db.query(Project).filter(Project.id == body.project_id).first():
-        raise HTTPException(404, "Project not found")
+    _project_or_404(db, body.project_id, user)
     if not body.objective.strip():
         raise HTTPException(400, "objective is required")
-    run = EngineeringRun(project_id=body.project_id, repo_url=body.repo_url,
+    run = EngineeringRun(project_id=body.project_id, owner_id=_owner(user), repo_url=body.repo_url,
                          objective=body.objective, status="QUEUED", report={})
     db.add(run); db.commit(); db.refresh(run)
     audit(db, "engineering.run", user["email"])
@@ -370,7 +463,8 @@ def create_engineering_run(body: EngineeringIn, background: BackgroundTasks,
 
 @router.get("/engineering/runs")
 def list_engineering_runs(limit: int = 20, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    rows = db.query(EngineeringRun).order_by(EngineeringRun.created_at.desc()).limit(limit).all()
+    rows = _visible(db.query(EngineeringRun), EngineeringRun, user).order_by(
+        EngineeringRun.created_at.desc()).limit(min(limit, 200)).all()
     return [{"id": r.id, "status": r.status, "repo_url": r.repo_url, "objective": r.objective,
              "pr_url": r.pr_url, "created_at": r.created_at.isoformat() if r.created_at else None}
             for r in rows]
@@ -378,7 +472,7 @@ def list_engineering_runs(limit: int = 20, db: Session = Depends(get_db), user=D
 
 @router.get("/engineering/runs/{rid}")
 def get_engineering_run(rid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    run = db.query(EngineeringRun).filter(EngineeringRun.id == rid).first()
+    run = _get_owned(db, EngineeringRun, rid, user, "Engineering run")
     if not run:
         raise HTTPException(404, "Engineering run not found")
     return {"id": run.id, "status": run.status, "repo_url": run.repo_url, "objective": run.objective,
@@ -466,10 +560,9 @@ def create_build(body: BuildIn, background: BackgroundTasks, db: Session = Depen
                  user=Depends(get_current_user)):
     if not body.name.strip():
         raise HTTPException(400, "name is required")
-    if body.project_id and not db.query(Project).filter(Project.id == body.project_id).first():
-        raise HTTPException(404, "Project not found")
-    run = BuildRun(project_id=body.project_id, name=body.name, description=body.description,
-                   status="QUEUED")
+    _project_or_404(db, body.project_id, user)
+    run = BuildRun(project_id=body.project_id, owner_id=_owner(user), name=body.name,
+                   description=body.description, status="QUEUED")
     db.add(run); db.commit(); db.refresh(run)
     audit(db, "build.create", user["email"])
     background.add_task(_run_build, run.id, body.project_id or "", body.name, body.description,
@@ -479,32 +572,30 @@ def create_build(body: BuildIn, background: BackgroundTasks, db: Session = Depen
 
 @router.get("/builds")
 def list_builds(limit: int = 20, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    rows = db.query(BuildRun).order_by(BuildRun.created_at.desc()).limit(limit).all()
+    rows = _visible(db.query(BuildRun), BuildRun, user).order_by(
+        BuildRun.created_at.desc()).limit(min(limit, 200)).all()
     return [{"id": r.id, "name": r.name, "status": r.status, "repo_url": r.repo_url,
              "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
 
 
 @router.get("/builds/{bid}")
 def get_build(bid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    run = db.query(BuildRun).filter(BuildRun.id == bid).first()
-    if not run:
-        raise HTTPException(404, "Build not found")
+    run = _get_owned(db, BuildRun, bid, user, "Build")
     return {"id": run.id, "name": run.name, "status": run.status, "spec": run.spec,
             "path": run.path, "repo_url": run.repo_url, "report": run.report or {}}
 
 
 @router.get("/builds/{bid}/events")
-async def build_events(bid: str, user=Depends(get_current_user)):
-    return StreamingResponse(_sse(bus.stream(bid)), media_type="text/event-stream",
-                             headers=_SSE_HEADERS)
+async def build_events(bid: str, db: Session = Depends(get_db),
+                       user=Depends(get_current_user)):
+    _require_stream_access(db, BuildRun, bid, user, "Build")
+    return _stream(user, bus.stream(bid))
 
 
 @router.get("/builds/{bid}/files")
 def build_files(bid: str, path: Optional[str] = None, db: Session = Depends(get_db),
                 user=Depends(get_current_user)):
-    run = db.query(BuildRun).filter(BuildRun.id == bid).first()
-    if not run:
-        raise HTTPException(404, "Build not found")
+    run = _get_owned(db, BuildRun, bid, user, "Build")
     files = list_project_files(run.path or "")
     if path:
         for entry in files:
@@ -548,7 +639,7 @@ class KnowledgeIn(BaseModel):
 @router.get("/knowledge")
 def list_knowledge(q: str = "", kind: Optional[str] = None, limit: int = 25,
                    db: Session = Depends(get_db), user=Depends(get_current_user)):
-    query = db.query(KnowledgeEntry)
+    query = _visible(db.query(KnowledgeEntry), KnowledgeEntry, user)
     if kind:
         query = query.filter(KnowledgeEntry.kind == kind)
     rows = query.order_by(KnowledgeEntry.created_at.desc()).limit(500).all()
@@ -564,17 +655,16 @@ def list_knowledge(q: str = "", kind: Optional[str] = None, limit: int = 25,
 
 @router.get("/knowledge/stats")
 def knowledge_stats(db: Session = Depends(get_db), user=Depends(get_current_user)):
-    rows = db.query(KnowledgeEntry.kind, func.count(KnowledgeEntry.id)).group_by(
+    owned = _visible(db.query(KnowledgeEntry), KnowledgeEntry, user)
+    rows = owned.with_entities(KnowledgeEntry.kind, func.count(KnowledgeEntry.id)).group_by(
         KnowledgeEntry.kind).all()
-    total = db.query(func.count(KnowledgeEntry.id)).scalar() or 0
+    total = sum(count for _, count in rows)
     return {"total": total, "by_kind": {kind: count for kind, count in rows}}
 
 
 @router.get("/knowledge/{kid}")
 def get_knowledge(kid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    entry = db.query(KnowledgeEntry).filter(KnowledgeEntry.id == kid).first()
-    if not entry:
-        raise HTTPException(404, "Knowledge entry not found")
+    entry = _get_owned(db, KnowledgeEntry, kid, user, "Knowledge entry")
     return {"id": entry.id, "kind": entry.kind, "title": entry.title,
             "summary": entry.summary, "tags": entry.tags or [], "content": entry.content,
             "created_at": entry.created_at.isoformat() if entry.created_at else None}
@@ -584,8 +674,10 @@ def get_knowledge(kid: str, db: Session = Depends(get_db), user=Depends(get_curr
 def create_knowledge(body: KnowledgeIn, db: Session = Depends(get_db),
                      user=Depends(get_current_user)):
     kind = body.kind if body.kind in KINDS else "note"
+    _project_or_404(db, body.project_id, user)
     entry = KnowledgeEntry(
-        project_id=body.project_id, kind=kind, title=body.title.strip()[:200],
+        project_id=body.project_id, owner_id=_owner(user), kind=kind,
+        title=body.title.strip()[:200],
         summary=body.summary[:2000], tags=body.tags[:10],
         body=build_body(body.title, body.summary, body.body),
         content={"body": body.body, "author": user.get("email")})
@@ -594,11 +686,148 @@ def create_knowledge(body: KnowledgeIn, db: Session = Depends(get_db),
     return {"id": entry.id, "title": entry.title, "kind": entry.kind}
 
 
+
+# --------------------------------------------------------------------------
+# Deployment posture
+# --------------------------------------------------------------------------
+@router.get("/system/status")
+def system_status(request: Request, db: Session = Depends(get_db),
+                  user=Depends(require_role("owner", "admin"))):
+    """What this deployment actually enforces — not what it hopes to."""
+    try:
+        vault = SecretVault.from_env().info()
+    except VaultUnavailable:
+        vault = {"configured": False, "active_key": None, "rotation_pending": False,
+                 "previous_keys": []}
+    else:
+        vault["configured"] = True
+        vault["rotation_pending"] = bool(_visible(
+            db.query(SecretRecord).filter(SecretRecord.key_id != vault["active_key"]),
+            SecretRecord, user).first())
+    limiter = getattr(getattr(request.app, "state", None), "rate_limiter", None)
+    return {
+        "auth": {"mode": auth_mode(), "strict_isolation": _strict_isolation(),
+                 "role": user.get("role"), "tenant": tenant_id(user)},
+        "vault": vault,
+        "limits": limiter.stats() if limiter else {},
+        "streams": {"max_per_identity": MAX_STREAMS_PER_USER,
+                    "active": len(stream_limiter.snapshot())},
+        "telemetry": {"calls": db.query(func.count(ModelCall.id)).scalar() or 0,
+                      "cost_usd": round(float(db.query(
+                          func.coalesce(func.sum(ModelCall.cost_usd), 0.0)).scalar() or 0.0), 6)},
+    }
+
+
+# --------------------------------------------------------------------------
+# Secrets vault: encrypted, rotated, never readable back through the API
+# --------------------------------------------------------------------------
+_SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
+def _vault():
+    try:
+        return SecretVault.from_env()
+    except VaultUnavailable as exc:
+        raise HTTPException(503, "secret vault is not configured",
+                            headers={"X-Vault": "unconfigured"}) from exc
+
+
+def _secret_meta(row: SecretRecord) -> dict:
+    return {"name": row.name, "key_id": row.key_id, "fingerprint": row.fingerprint,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None}
+
+
+def get_secret_value(db: Session, name: str, owner_id: str) -> str | None:
+    """Server-side secret read (agents use this; the HTTP API never exposes values)."""
+    row = db.query(SecretRecord).filter(SecretRecord.name == name,
+                                        SecretRecord.owner_id == owner_id).first()
+    if not row:
+        return None
+    try:
+        return _vault().open(row.name, row.key_id, row.ciphertext)
+    except (VaultUnavailable, VaultError):
+        return None
+
+
+@router.get("/secrets")
+def list_secrets(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    vault = _vault()
+    rows = _visible(db.query(SecretRecord), SecretRecord, user).order_by(
+        SecretRecord.name).all()
+    stale = [row.name for row in rows if row.key_id != vault.active]
+    info = vault.info()
+    info["rotation_pending"] = bool(stale)
+    return {"secrets": [_secret_meta(row) for row in rows], "count": len(rows),
+            "vault": info, "stale": stale}
+
+
+@router.post("/secrets")
+def put_secret(body: "SecretIn", db: Session = Depends(get_db),
+               user=Depends(get_current_user)):
+    name = body.name.strip().upper()
+    if not _SECRET_NAME_RE.match(name):
+        raise HTTPException(400, "secret name must match ^[A-Z][A-Z0-9_]{1,63}$")
+    vault = _vault()
+    sealed = vault.seal(name, body.value)
+    row = db.query(SecretRecord).filter(SecretRecord.name == name,
+                                        SecretRecord.owner_id == _owner(user)).first()
+    if row is None:
+        row = SecretRecord(owner_id=_owner(user), name=name)
+        db.add(row)
+    row.key_id, row.ciphertext, row.fingerprint = sealed.key_id, sealed.token, sealed.fingerprint
+    db.commit(); db.refresh(row)
+    audit(db, "secret.write", user["email"], tenant_id(user))
+    return _secret_meta(row)
+
+
+@router.post("/secrets/rotate")
+def rotate_secrets(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Re-seal every secret under the active key. Idempotent and safe to re-run."""
+    vault = _vault()
+    rows = _visible(db.query(SecretRecord), SecretRecord, user).all()
+    rotated, failed = 0, []
+    for row in rows:
+        try:
+            if row.key_id == vault.active:
+                continue
+            sealed = vault.reseal(row.name, row.key_id, row.ciphertext)
+        except (VaultError, DecryptionError):
+            failed.append(row.name)
+            continue
+        row.key_id, row.ciphertext, row.fingerprint = sealed.key_id, sealed.token, sealed.fingerprint
+        rotated += 1
+    db.commit()
+    audit(db, "secret.rotate", user["email"], tenant_id(user))
+    return {"rotated": rotated, "failed": failed, "active_key": vault.active,
+            "remaining_stale": sum(1 for r in rows if r.key_id != vault.active)}
+
+
+@router.get("/secrets/{name}")
+def get_secret(name: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    row = _visible(db.query(SecretRecord).filter(SecretRecord.name == name.upper()),
+                   SecretRecord, user).first()
+    if not row:
+        raise HTTPException(404, "Secret not found")
+    return _secret_meta(row)
+
+
+@router.delete("/secrets/{name}")
+def delete_secret(name: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    row = _visible(db.query(SecretRecord).filter(SecretRecord.name == name.upper()),
+                   SecretRecord, user).first()
+    if not row:
+        raise HTTPException(404, "Secret not found")
+    db.delete(row); db.commit()
+    audit(db, "secret.delete", user["email"], tenant_id(user))
+    return {"deleted": name.upper()}
+
+
 # --------------------------------------------------------------------------
 # Usage / telemetry
 # --------------------------------------------------------------------------
 @router.get("/usage/summary")
-def usage_summary(db: Session = Depends(get_db), user=Depends(get_current_user)):
+def usage_summary(db: Session = Depends(get_db),
+                  user=Depends(require_role("owner", "admin"))):
     from packages.model_router.router import router as mr
 
     totals = db.query(
@@ -662,13 +891,12 @@ def deployment_providers(user=Depends(get_current_user)):
 
 @router.post("/deployments")
 def create_deployment(body: DeployIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    build = db.query(BuildRun).filter(BuildRun.id == body.build_id).first()
-    if not build:
-        raise HTTPException(404, "Build not found")
+    build = _get_owned(db, BuildRun, body.build_id, user, "Build")
     if build.status != "COMPLETED":
         raise HTTPException(409, f"Build must be COMPLETED before deploying (is {build.status})")
-    deployment = Deployment(build_id=build.id, environment=body.environment,
-                            provider=body.provider, status="pending")
+    deployment = Deployment(build_id=build.id, owner_id=_owner(user),
+                            environment=body.environment, provider=body.provider,
+                            status="pending")
     db.add(deployment); db.commit(); db.refresh(deployment)
     result = deploy_project(build.path, build_name=build.name, environment=body.environment,
                             provider_name=body.provider, approve=body.approve,
@@ -684,7 +912,8 @@ def create_deployment(body: DeployIn, db: Session = Depends(get_db), user=Depend
 
 @router.get("/deployments")
 def list_deployments(limit: int = 20, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    rows = db.query(Deployment).order_by(Deployment.created_at.desc()).limit(limit).all()
+    rows = _visible(db.query(Deployment), Deployment, user).order_by(
+        Deployment.created_at.desc()).limit(min(limit, 200)).all()
     return [{"id": r.id, "build_id": r.build_id, "environment": r.environment,
              "provider": r.provider, "status": r.status, "url": r.url,
              "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
@@ -692,28 +921,38 @@ def list_deployments(limit: int = 20, db: Session = Depends(get_db), user=Depend
 
 @router.get("/deployments/{did}")
 def get_deployment(did: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    d = db.query(Deployment).filter(Deployment.id == did).first()
-    if not d:
-        raise HTTPException(404, "Deployment not found")
+    d = _get_owned(db, Deployment, did, user, "Deployment")
     return {"id": d.id, "build_id": d.build_id, "environment": d.environment,
             "provider": d.provider, "status": d.status, "url": d.url,
             "logs": d.logs or [], "report": d.report or {}}
 
 
 @router.get("/deployments/{did}/events")
-async def deployment_events(did: str, user=Depends(get_current_user)):
-    return StreamingResponse(_sse(bus.stream(did)), media_type="text/event-stream",
-                             headers=_SSE_HEADERS)
+async def deployment_events(did: str, db: Session = Depends(get_db),
+                            user=Depends(get_current_user)):
+    _require_stream_access(db, Deployment, did, user, "Deployment")
+    return _stream(user, bus.stream(did))
 
 
 @router.get("/artifacts/{aid}")
 def artifact(aid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     a = db.query(Artifact).filter(Artifact.id == aid).first()
-    if not a: raise HTTPException(404, "Artifact not found")
+    if not a:
+        raise HTTPException(404, "Artifact not found")
+    if a.project_id:
+        _get_owned(db, Project, a.project_id, user, "Artifact")
     return {"id": a.id, "type": a.type, "content": a.content}
 
 
 @router.get("/billing/usage")
-def billing_usage(user=Depends(get_current_user)):
+def billing_usage(db: Session = Depends(get_db), user=Depends(require_role("owner", "admin"))):
+    """Workspace billing snapshot: persisted spend, plan and quota headroom."""
     from packages.model_router.router import router as mr
-    return {"cost_usd": round(mr.total_cost(), 6), "calls": len(mr.usage_log), "plan": "free"}
+    spent = db.query(func.coalesce(func.sum(ModelCall.cost_usd), 0.0)).scalar() or 0.0
+    calls = db.query(func.count(ModelCall.id)).scalar() or 0
+    plan = str(user.get("plan") or "free").lower()
+    quota = PLAN_QUOTAS.get(plan, PLAN_QUOTAS["free"])
+    return {"plan": plan, "cost_usd": round(float(spent), 6), "calls": calls,
+            "quota_usd": quota, "remaining_usd": round(max(0.0, quota - float(spent)), 6),
+            "live_session": {"cost_usd": round(mr.total_cost(), 6),
+                             "calls": len(mr.usage_log)}}

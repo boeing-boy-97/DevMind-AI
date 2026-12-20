@@ -1,10 +1,14 @@
 import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api.routes import router
-from app.db import SessionLocal, ModelCall
+
+from app.api.routes import router, stream_limiter
+from app.db import ModelCall, SessionLocal, ensure_columns
+from app.middleware import BodyLimitMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
 from packages.event_system.events import bus
 from packages.model_router.router import router as model_router
+from packages.security.ratelimit import RateLimiter
 
 
 def record_model_call(record: dict) -> None:
@@ -39,8 +43,19 @@ def record_model_call(record: dict) -> None:
 
 
 model_router.set_sink(record_model_call)
+ensure_columns()
+
 app = FastAPI(title="DevMind AI API", version="1.0.0")
-# CORS: explicit origins (comma-separated CORS_ORIGINS); dev defaults only.
+
+# Rate limiting is per identity, in-process by default. Tests and multi-instance
+# deployments can swap `app.state.rate_limiter` for a shared store.
+app.state.rate_limiter = RateLimiter.from_env()
+app.state.stream_limiter = stream_limiter
+
+app.add_middleware(RateLimitMiddleware, limiter_provider=lambda: app.state.rate_limiter)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(BodyLimitMiddleware)
+# CORS is added last so it wraps everything — a 429 or 413 still carries CORS headers.
 _origins = [o.strip() for o in os.environ.get(
     "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",") if o.strip()]
 app.add_middleware(
@@ -50,7 +65,13 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining",
+                    "X-RateLimit-Rule", "X-RateLimit-Reset"],
 )
+
 app.include_router(router, prefix="/api/v1")
+
+
 @app.get("/health")
-def health(): return {"status": "ok", "service": "devmind-api", "version": "1.0.0"}
+def health():
+    return {"status": "ok", "service": "devmind-api", "version": "1.0.0"}

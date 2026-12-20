@@ -15,7 +15,20 @@ async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
     ...opts,
   });
   const text = await r.text();
-  if (!r.ok) throw new ApiError(text || `Request failed (${r.status})`, r.status);
+  if (!r.ok) {
+    let message = text;
+    try {
+      const parsed = JSON.parse(text);
+      message = parsed?.detail || parsed?.message || text;
+    } catch {
+      /* non-JSON error body — keep the raw text */
+    }
+    if (r.status === 429) {
+      const retry = r.headers.get("Retry-After");
+      message = `${message}${retry ? ` — retry in ${retry}s` : ""}`;
+    }
+    throw new ApiError(message || `Request failed (${r.status})`, r.status);
+  }
   return text ? JSON.parse(text) : ({} as T);
 }
 
@@ -117,4 +130,11 @@ export const api = {
   knowledgeStats: () => req<{ total: number; by_kind: Record<string, number> }>("/knowledge/stats"),
   addKnowledge: (body: { title: string; summary?: string; body?: string; kind?: string; tags?: string[] }) =>
     req("/knowledge", { method: "POST", body: JSON.stringify(body) }),
+  systemStatus: () => req<{
+    auth: { mode: string; strict_isolation: boolean; role: string; tenant: string };
+    vault: { configured: boolean; active_key: string | null; rotation_pending: boolean };
+    limits: { keys: number; blocked: number; rules: Record<string, number> };
+    streams: { max_per_identity: number; active: number };
+    telemetry: { calls: number; cost_usd: number };
+  }>("/system/status"),
 };

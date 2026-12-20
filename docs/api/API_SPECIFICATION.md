@@ -164,3 +164,40 @@ Kind histogram; full entry with structured `content`.
 
 Reports from builds, engineering runs and workflows are ingested automatically (`source_id` =
 run id, idempotent).
+
+
+## Authentication
+
+Send `Authorization: Bearer <supabase-jwt>`. Without Supabase configuration the API runs in
+dev mode as `dev-user`; in production with no configuration every request returns `503`.
+
+| Situation | Status |
+|---|---|
+| missing/invalid/expired token | `401` |
+| `service_role` token on a user endpoint | `401` |
+| role not allowed for the operation | `403` |
+| tenancy check fails | `404` (ids are not probeable) |
+| rate limit exceeded | `429` + `Retry-After` |
+| body over `DEVMIND_MAX_BODY_BYTES` | `413` |
+
+## Rate limit headers
+
+Every response carries `X-RateLimit-Rule`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+`X-RateLimit-Reset`; a `429` also carries `Retry-After` in seconds.
+
+## Secrets
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/secrets` | `{name, value}` — name `^[A-Z][A-Z0-9_]{1,63}$`; returns metadata only |
+| `GET /api/v1/secrets` | metadata, vault info and the list of `stale` (pre-rotation) names |
+| `GET /api/v1/secrets/{name}` | metadata; **values are never returned** |
+| `DELETE /api/v1/secrets/{name}` | remove |
+| `POST /api/v1/secrets/rotate` | re-seal everything under the active key → `{rotated, failed, active_key, remaining_stale}` |
+
+An unconfigured vault answers `503` with `X-Vault: unconfigured`.
+
+## Billing snapshot
+
+`GET /api/v1/billing/usage` (owner/admin) → `{plan, cost_usd, calls, quota_usd, remaining_usd, live_session}`.
+`GET /api/v1/usage/summary` and `/usage/calls` are likewise owner/admin only.
