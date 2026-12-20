@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
 import json, uuid
-from app.db import get_db, SessionLocal, Project, Workflow, AgentTask, Repository, Artifact, TestRun, EngineeringRun, BuildRun, audit
+from app.db import get_db, SessionLocal, Project, Workflow, AgentTask, Repository, Artifact, TestRun, EngineeringRun, BuildRun, Deployment, audit
 from app.auth import get_current_user
 from agents.orchestrator.orchestrator import orchestrator
 from packages.repository_indexer.indexer import analyse_repo
@@ -15,6 +15,8 @@ from packages.quality.test_runner import run_tests
 from packages.github_client.github_client import GitHubClient, GitHubError, parse_repo_url
 from agents.orchestrator.engineering import pipeline as engineering_pipeline
 from agents.orchestrator.build import build_pipeline, list_project_files
+from packages.deploy.base import provider_status
+from packages.deploy.service import deploy_project
 from agents.debugging.agent import DebuggingAgent
 from packages.contracts.schemas import AgentTask as AgentTaskSchema
 
@@ -494,11 +496,62 @@ def build_files(bid: str, path: Optional[str] = None, db: Session = Depends(get_
     return {"path": run.path, "count": len(files), "files": files}
 
 
+class DeployIn(BaseModel):
+    build_id: str
+    environment: str = "preview"
+    provider: str = "local"
+    approve: bool = False
+
+
+@router.get("/deployments/providers")
+def deployment_providers(user=Depends(get_current_user)):
+    return provider_status()
+
+
 @router.post("/deployments")
-def deploy(body: dict, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    audit(db, "deploy.prepare", user["email"])
-    env = body.get("environment", "staging")
-    return {"status": "prepared", "environment": env, "requires_approval": env == "production"}
+def create_deployment(body: DeployIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    build = db.query(BuildRun).filter(BuildRun.id == body.build_id).first()
+    if not build:
+        raise HTTPException(404, "Build not found")
+    if build.status != "COMPLETED":
+        raise HTTPException(409, f"Build must be COMPLETED before deploying (is {build.status})")
+    deployment = Deployment(build_id=build.id, environment=body.environment,
+                            provider=body.provider, status="pending")
+    db.add(deployment); db.commit(); db.refresh(deployment)
+    result = deploy_project(build.path, build_name=build.name, environment=body.environment,
+                            provider_name=body.provider, approve=body.approve,
+                            channel=deployment.id)
+    deployment.status = result["status"]
+    deployment.url = result.get("url", "")
+    deployment.logs = result.get("logs", [])
+    deployment.report = result
+    db.commit()
+    audit(db, f"deploy.{body.environment}", user["email"])
+    return {"id": deployment.id, **result}
+
+
+@router.get("/deployments")
+def list_deployments(limit: int = 20, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    rows = db.query(Deployment).order_by(Deployment.created_at.desc()).limit(limit).all()
+    return [{"id": r.id, "build_id": r.build_id, "environment": r.environment,
+             "provider": r.provider, "status": r.status, "url": r.url,
+             "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
+
+
+@router.get("/deployments/{did}")
+def get_deployment(did: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    d = db.query(Deployment).filter(Deployment.id == did).first()
+    if not d:
+        raise HTTPException(404, "Deployment not found")
+    return {"id": d.id, "build_id": d.build_id, "environment": d.environment,
+            "provider": d.provider, "status": d.status, "url": d.url,
+            "logs": d.logs or [], "report": d.report or {}}
+
+
+@router.get("/deployments/{did}/events")
+async def deployment_events(did: str, user=Depends(get_current_user)):
+    return StreamingResponse(_sse(bus.stream(did)), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
 
 
 @router.get("/artifacts/{aid}")

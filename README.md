@@ -78,11 +78,16 @@ FastAPI + Next.js project, then `compileall`, the project's own pytest suite and
 scanner must all pass before the build is marked `COMPLETED`. Files are browsable in Build
 Studio with a Monaco editor, and `publish: true` creates a private GitHub repo and pushes.
 
+Completed builds can then be deployed: the **local** provider boots the generated API in a
+short-lived process, health-checks it and streams the logs (proof it runs), while **Vercel**
+stays in dry-run until `VERCEL_TOKEN` is configured. Production deployments require explicit approval.
+
 ## Key endpoints
 
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/v1/builds` | Mode A: generate a project from a description |
+| `POST /api/v1/deployments` | Deploy a completed build (local smoke deploy / Vercel dry-run) |
 | `GET /api/v1/builds/{id}` · `/files` · `/events` | build status, generated files, live stream |
 | `POST /api/v1/engineering/runs` | Start a Mode-B run (repo → analysis → fixes → PR) |
 | `GET /api/v1/engineering/runs/{id}` | Poll run status, steps and full report |

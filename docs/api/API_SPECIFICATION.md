@@ -111,3 +111,27 @@ Returns the generated file tree with contents (`path`, `size`, `language`) for t
 
 ### `GET /api/v1/builds/{id}/events`
 `text/event-stream` — `build.started`, `step`, `build.completed|blocked|failed`, then `event: done`.
+
+
+## Deployments
+
+### `GET /api/v1/deployments/providers`
+```json
+{"local": {"available": true, "label": "Local smoke deploy", "detail": "…"},
+ "vercel": {"available": false, "label": "Vercel", "detail": "Requires VERCEL_TOKEN…"}}
+```
+
+### `POST /api/v1/deployments`
+```json
+{"build_id": "...", "environment": "preview|staging|production", "provider": "local|vercel", "approve": false}
+```
+→ `{"id", "status": "deployed|failed|blocked|dry_run", "url", "logs", "detail", "approval_required", "duration_ms"}`
+
+Rules enforced server-side:
+- the build must be `COMPLETED` (`409` otherwise)
+- `production` without `"approve": true` → `blocked` + `approval_required: true`
+- `vercel` without `VERCEL_TOKEN` → `dry_run` (never touches an account)
+- unknown environment/provider → `blocked` with an explicit reason
+
+### `GET /api/v1/deployments` · `GET /api/v1/deployments/{id}` · `/events`
+History, single deployment with logs, and an SSE stream (`deploy.started`, `deploy.logs`, terminal event).

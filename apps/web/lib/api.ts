@@ -98,6 +98,10 @@ export const api = {
   builds: () => req<{ id: string; name: string; status: string; repo_url: string }[]>("/builds"),
   build: (id: string) => req<any>(`/builds/${id}`),
   buildFiles: (id: string) => req<{ count: number; files: { path: string; content: string; language: string; size: number }[] }>(`/builds/${id}/files`),
-  deploy: (environment: string) => req("/deployments", { method: "POST", body: JSON.stringify({ environment }) }),
+  deployProviders: () => req<Record<string, { available: boolean; label: string; detail: string }>>("/deployments/providers"),
+  deployments: () => req<any[]>("/deployments"),
+  deployment: (id: string) => req<any>(`/deployments/${id}`),
+  deploy: (body: { build_id: string; environment: string; provider: string; approve?: boolean }) =>
+    req<any>("/deployments", { method: "POST", body: JSON.stringify(body) }),
   usage: () => req<{ cost_usd: number; calls: number; plan: string }>("/billing/usage"),
 };

@@ -106,6 +106,20 @@ class BuildRun(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class Deployment(Base):
+    """A deployment attempt for a generated build."""
+    __tablename__ = "deployments"
+    id = Column(String, primary_key=True, default=_uuid)
+    build_id = Column(String, ForeignKey("build_runs.id"), nullable=True)
+    environment = Column(String, default="preview")
+    provider = Column(String, default="local")
+    status = Column(String, default="pending")  # deployed|failed|blocked|dry_run
+    url = Column(String, default="")
+    logs = Column(JSON, default=list)
+    report = Column(JSON, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id = Column(String, primary_key=True, default=_uuid)
