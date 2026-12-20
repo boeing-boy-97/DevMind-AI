@@ -4,24 +4,43 @@ const API = process.env.API_INTERNAL_URL || process.env.NEXT_PUBLIC_API_URL || "
 
 async function handler(req: Request, { params }: { params: { path: string[] } }) {
   const path = params.path.map(encodeURIComponent).join("/");
-  const search = new URL(req.url).search;           // forward query strings verbatim
+  const search = new URL(req.url).search;
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.text();
+
+  let upstream: Response;
   try {
-    const upstream = await fetch(`${API}/api/v1/${path}${search}`, {
+    upstream = await fetch(`${API}/api/v1/${path}${search}`, {
       method: req.method,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Accept: req.headers.get("accept") || "*/*" },
       body,
       cache: "no-store",
-    });
-    const text = await upstream.text();
-    return new NextResponse(text, {
-      status: upstream.status,
-      headers: { "Content-Type": upstream.headers.get("content-type") || "application/json" },
     });
   } catch {
     return NextResponse.json({ error: "API unavailable", detail: `Could not reach ${API}` }, { status: 502 });
   }
+
+  const contentType = upstream.headers.get("content-type") || "application/json";
+
+  // Server-sent events must stream through untouched (no buffering, no re-encoding).
+  if (contentType.includes("text/event-stream") && upstream.body) {
+    return new NextResponse(upstream.body, {
+      status: upstream.status,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
+  const text = await upstream.text();
+  return new NextResponse(text, {
+    status: upstream.status,
+    headers: { "Content-Type": contentType },
+  });
 }
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 export { handler as GET, handler as POST, handler as PUT, handler as PATCH, handler as DELETE };

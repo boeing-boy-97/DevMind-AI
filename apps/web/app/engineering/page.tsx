@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { api, Analysis, EngineeringRun, Project } from "../../lib/api";
+import { api, Analysis, EngineeringRun, Project, StreamEvent, streamEvents } from "../../lib/api";
 
 const statusColor: Record<string, string> = {
   ok: "#16a34a", completed: "#16a34a", RUNNING: "#2563eb", QUEUED: "#64748b",
@@ -19,10 +19,15 @@ export default function Engineering() {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const poll = useRef<ReturnType<typeof setInterval> | null>(null);
+  const unsubscribe = useRef<(() => void) | null>(null);
+  const [live, setLive] = useState<StreamEvent[]>([]);
 
   useEffect(() => {
     api.projects().then((p) => { setProjects(p); if (p[0]) setPid(p[0].id); }).catch(() => {});
-    return () => { if (poll.current) clearInterval(poll.current); };
+    return () => {
+      if (poll.current) clearInterval(poll.current);
+      if (unsubscribe.current) unsubscribe.current();
+    };
   }, []);
 
   const runAction = async (label: string, fn: () => Promise<void>) => {
@@ -38,7 +43,11 @@ export default function Engineering() {
 
   const start = () => runAction("start", async () => {
     const { id } = await api.startEngineeringRun(repoUrl, objective, { project_id: pid || undefined, open_pr: true });
-    setRunId(id); setRun(null);
+    setRunId(id); setRun(null); setLive([]);
+    if (unsubscribe.current) unsubscribe.current();
+    unsubscribe.current = streamEvents(id, (e) => {
+      setLive((prev) => [...prev.slice(-200), e]);
+    });
     if (poll.current) clearInterval(poll.current);
     poll.current = setInterval(async () => {
       try {
@@ -102,6 +111,25 @@ export default function Engineering() {
               <li key={i}><code>{r.severity}</code> {r.message} — {r.file} ×{r.hits}</li>))}
             </ul>
           )}
+        </div>
+      )}
+
+      {live.length > 0 && (
+        <div className="card">
+          <h2>Live agent activity</h2>
+          <p className="muted">Streamed over SSE · {live.length} events</p>
+          <ol className="steps">
+            {live.filter((e) => e.type !== "heartbeat").map((e, i) => (
+              <li key={i}>
+                <code>{e.type}</code>{" "}
+                {e.name && <strong>{e.name}</strong>}{" "}
+                {e.agent && <strong>{e.agent}</strong>}{" "}
+                {e.detail || e.summary || e.report || ""}
+                {typeof e.passed === "number" && ` ${e.passed} passed / ${e.failed} failed`}
+                {e.url && <> — <a href={e.url} target="_blank" rel="noreferrer">pull request</a></>}
+              </li>
+            ))}
+          </ol>
         </div>
       )}
 

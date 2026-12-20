@@ -133,6 +133,15 @@ def push(path: str, branch: str, token: str | None = None, remote: str = "origin
     return {"ok": proc.returncode == 0, "branch": branch, "stderr": proc.stderr[-500:]}
 
 
+def revert_all(path: str) -> dict:
+    """Discard every uncommitted change in a worktree (used when a patch regresses tests)."""
+    if not open_repo(path):
+        return {"ok": False, "reason": "not a git repository"}
+    _run(path, "checkout", "--", ".", check=False)
+    _run(path, "clean", "-fd", check=False)
+    return {"ok": True, "clean": changed_files(path) == []}
+
+
 def current_branch(path: str) -> str:
     return _run(path, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
 

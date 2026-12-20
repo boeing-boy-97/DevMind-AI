@@ -15,9 +15,28 @@ from packages.quality.test_runner import run_tests
 from packages.github_client.github_client import GitHubClient, GitHubError, parse_repo_url
 from agents.orchestrator.engineering import pipeline as engineering_pipeline
 from agents.debugging.agent import DebuggingAgent
-from packages.contracts.schemas import AgentTask
+from packages.contracts.schemas import AgentTask as AgentTaskSchema
 
 log = logging.getLogger("devmind.routes")
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+async def _sse(source):
+    """Serialise an async event stream to SSE frames, emitting a final done frame."""
+    try:
+        async for event in source:
+            yield f"data: {json.dumps(event, default=str)}\n\n"
+    except asyncio.CancelledError:  # client disconnected
+        raise
+    except Exception as exc:  # noqa: BLE001
+        yield f"data: {json.dumps({'type': 'stream.error', 'detail': str(exc)})}\n\n"
+    finally:
+        yield "event: done\ndata: {}\n\n"
 
 router = APIRouter()
 AGENTS = [
@@ -71,20 +90,51 @@ def agent_tasks(aid: str, db: Session = Depends(get_db), user=Depends(get_curren
     rows = db.query(AgentTask).filter(AgentTask.agent_id == aid).all()
     return [{"id": t.id, "status": t.status, "objective": t.objective} for t in rows]
 
+def _run_workflow(wid: str, project_id: str, objective: str, mode: str):
+    """Execute a Mode-A workflow in the background, streaming events."""
+    db = SessionLocal()
+    try:
+        wf = db.query(Workflow).filter(Workflow.id == wid).first()
+        if wf:
+            wf.status = "RUNNING"
+            db.commit()
+        result = asyncio.run(orchestrator.execute(project_id, objective, mode, channel=wid))
+        wf = db.query(Workflow).filter(Workflow.id == wid).first()
+        if wf:
+            wf.status = result["status"]
+            wf.state = result
+        for r in result["results"]:
+            db.add(AgentTask(workflow_id=wid, status=r["status"], objective=r["summary"][:500], result=r))
+        db.add(Artifact(project_id=project_id, type="engineering_report",
+                        content={"report": result["report"], "cost_usd": result["cost_usd"]}))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.exception("workflow %s crashed", wid)
+        wf = db.query(Workflow).filter(Workflow.id == wid).first()
+        if wf:
+            wf.status = "FAILED"
+            wf.state = {"error": str(exc)}
+            db.commit()
+        bus.publish({"channel": wid, "type": "workflow.failed", "detail": str(exc)})
+        bus.close(wid, reason="FAILED")
+    finally:
+        db.close()
+
+
 @router.post("/workflows")
-async def create_workflow(w: WorkflowIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+def create_workflow(w: WorkflowIn, background: BackgroundTasks, db: Session = Depends(get_db),
+                    user=Depends(get_current_user)):
     proj = db.query(Project).filter(Project.id == w.project_id).first()
-    if not proj: raise HTTPException(404, "Project not found")
-    result = await orchestrator.execute(w.project_id, w.objective, w.mode)
-    wf = Workflow(id=result["workflow_id"], project_id=w.project_id, status=result["status"], state=result)
-    db.add(wf)
-    for r in result["results"]:
-        db.add(AgentTask(workflow_id=result["workflow_id"], status=r["status"], objective=r["summary"][:500], result=r))
-    db.add(Artifact(project_id=w.project_id, type="engineering_report", content={"report": result["report"], "cost_usd": result["cost_usd"]}))
+    if not proj:
+        raise HTTPException(404, "Project not found")
+    wid = f"wf_{uuid.uuid4().hex[:8]}"
+    db.add(Workflow(id=wid, project_id=w.project_id, status="QUEUED",
+                    state={"objective": w.objective, "mode": w.mode}))
     db.commit()
     audit(db, "workflow.create", user["email"])
-    await bus.publish({"type": "workflow_completed", **result})
-    return result
+    background.add_task(_run_workflow, wid, w.project_id, w.objective, w.mode)
+    return {"workflow_id": wid, "channel": wid, "status": "QUEUED", "mode": w.mode}
+
 
 @router.get("/workflows/{wid}")
 def get_workflow(wid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
@@ -101,10 +151,17 @@ def cancel_workflow(wid: str, db: Session = Depends(get_db), user=Depends(get_cu
 
 @router.get("/workflows/{wid}/events")
 async def workflow_events(wid: str, user=Depends(get_current_user)):
-    async def gen():
-        yield f"data: {json.dumps({'workflow_id': wid, 'status': 'streaming'})}\n\n"
-        yield f"data: {json.dumps({'workflow_id': wid, 'status': 'completed'})}\n\n"
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    """Server-sent events for a workflow: full replay, then live."""
+    return StreamingResponse(_sse(bus.stream(wid)), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
+
+
+@router.get("/engineering/runs/{rid}/events")
+async def engineering_events(rid: str, user=Depends(get_current_user)):
+    """Live agent activity for an engineering run."""
+    return StreamingResponse(_sse(bus.stream(rid)), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
+
 
 @router.post("/repositories/connect")
 def connect_repo(r: RepoIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
@@ -211,7 +268,7 @@ class DebugIn(BaseModel):
 async def debug_analyse(body: DebugIn, user=Depends(get_current_user)):
     """Parse a real stack trace and produce a grounded root-cause analysis."""
     agent = DebuggingAgent()
-    task = AgentTask(task_id=uuid.uuid4().hex[:8], project_id="adhoc", workflow_id="debug",
+    task = AgentTaskSchema(task_id=uuid.uuid4().hex[:8], project_id="adhoc", workflow_id="debug",
                      objective="Find the root cause and propose a minimal patch",
                      allowed_tools=["read_file"])
     result = await agent.run(task, trace=body.error, path=body.path or os.environ.get("DEVMIND_REPO_PATH", "."))
@@ -262,7 +319,8 @@ def _run_engineering(run_id: str, project_id: str, repo_url: str, objective: str
             return
         run.status = "RUNNING"
         db.commit()
-        result = asyncio.run(engineering_pipeline.run(project_id or "", repo_url, objective, open_pr=open_pr))
+        result = asyncio.run(engineering_pipeline.run(project_id or "", repo_url, objective,
+                                                     open_pr=open_pr, channel=run_id))
         run.status = result.get("status", "FAILED")
         run.report = result
         run.pr_url = (result.get("pull_request") or {}).get("url", "")

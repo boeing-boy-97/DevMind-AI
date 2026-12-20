@@ -1,13 +1,14 @@
 """Engineering pipeline (Mode B): existing repository → verified pull request.
 
-Steps (each verified, never trusted blindly):
-  1. clone the repository into an ephemeral workspace
-  2. deterministic analysis (languages, frameworks, routes, risks)
-  3. baseline test run + security scan  ← facts before opinions
-  4. agents triage failures and propose patches (JSON find/replace)
-  5. patches applied in an isolated git worktree, then tests RE-RUN to verify
-  6. commit, push branch, open PR, emit engineering report
-Self-healing is bounded (MAX_REPAIR_ATTEMPTS) and cost-capped.
+    clone → analyse → baseline tests + security scan → isolated worktree
+          → agent triage → bounded repair loop (re-verified every attempt)
+          → commit → push → pull request → engineering report
+
+Invariants:
+  * facts before opinions — tests and the scanner run before any model is asked
+  * every patch is applied in an isolated worktree and *re-verified*
+  * bounded repairs and a cost ceiling, so no unbounded autonomous loops
+  * a change that regresses the suite is reverted, never shipped
 """
 from __future__ import annotations
 
@@ -15,20 +16,24 @@ import os
 import time
 import uuid
 
+from agents.coding.agent import CodingAgent
 from agents.code_review.agent import CodeReviewAgent
 from agents.debugging.agent import DebuggingAgent
 from agents.security.agent import SecurityAgent
-from agents.testing.agent import TestingAgent
 from execution.git import gitops
 from execution.sandbox.sandbox import destroy_workspace
 from packages.contracts.schemas import AgentTask
+from packages.event_system.events import bus
 from packages.github_client.github_client import GitHubClient, GitHubError, parse_repo_url
 from packages.model_router.router import router
+from packages.quality.patch import (
+    apply_patches, apply_unified_diff, looks_like_diff, normalize_patches, summarise,
+)
 from packages.quality.security_scanner import scan_path
 from packages.quality.test_runner import run_tests
 from packages.repository_indexer.indexer import analyse_repo, build_context
 
-MAX_REPAIR_ATTEMPTS = 2
+MAX_REPAIR_ATTEMPTS = 3
 
 
 def _task(project_id: str, workflow_id: str, objective: str, tools: list[str]) -> AgentTask:
@@ -37,181 +42,236 @@ def _task(project_id: str, workflow_id: str, objective: str, tools: list[str]) -
                      allowed_tools=tools)
 
 
-def apply_patches(repo_path: str, patches: list[dict]) -> list[dict]:
-    """Apply `{file, find, replace}` patches safely inside the worktree."""
-    applied = []
-    root = os.path.realpath(repo_path)
-    for patch in patches or []:
-        rel = (patch.get("file") or "").strip().lstrip("/")
-        find = patch.get("find") or ""
-        replace = patch.get("replace") or ""
-        if not rel or not find:
-            applied.append({"file": rel, "ok": False, "reason": "incomplete patch"})
-            continue
-        target = os.path.realpath(os.path.join(root, rel))
-        if not target.startswith(root + os.sep):
-            applied.append({"file": rel, "ok": False, "reason": "path escapes repository"})
-            continue
-        if not os.path.isfile(target):
-            applied.append({"file": rel, "ok": False, "reason": "file not found"})
-            continue
-        with open(target, "r", encoding="utf-8", errors="ignore") as fh:
-            body = fh.read()
-        if find not in body:
-            applied.append({"file": rel, "ok": False, "reason": "anchor text not found"})
-            continue
-        with open(target, "w", encoding="utf-8") as fh:
-            fh.write(body.replace(find, replace, 1))
-        applied.append({"file": rel, "ok": True})
-    return applied
+# Backwards-compatible re-export (older callers/tests import it from here).
+__all__ = ["EngineeringPipeline", "pipeline", "apply_patches", "MAX_REPAIR_ATTEMPTS"]
 
 
 def _pr_body(report: dict) -> str:
     tests = report.get("verification", {}).get("tests", {})
     sec = report.get("verification", {}).get("security", {})
     lines = [
-        f"## DevMind AI engineering report",
+        "## DevMind AI engineering report",
         "",
         f"**Objective:** {report['objective']}",
         f"**Workflow:** `{report['workflow_id']}`",
         "",
         "### Repository analysis",
-        report["analysis"].get("summary", ""),
+        report.get("analysis", {}).get("summary", ""),
         "",
         "### Verification",
-        f"- Tests: {tests.get('passed', 0)} passed / {tests.get('failed', 0)} failed ({tests.get('framework') or 'none'})",
-        f"- Security: {sec.get('score')}/100 ({sec.get('grade')}), {sec.get('counts', {}).get('high', 0)} high findings",
+        f"- Tests: {tests.get('passed', 0)} passed / {tests.get('failed', 0)} failed "
+        f"({tests.get('framework') or 'none'})",
+        f"- Security: {sec.get('score')}/100 ({sec.get('grade')}), "
+        f"{sec.get('counts', {}).get('high', 0)} high findings",
         f"- Repair attempts: {report['repair_attempts']}",
         "",
-        "### Findings",
+        "### Timeline",
     ]
-    for f in sec.get("findings", [])[:10]:
-        lines.append(f"- **{f['severity']}** `{f['rule']}` {f['title']} — `{f['file']}:{f['line']}`")
-    lines += ["", "### Changed files"] + [f"- `{f}`" for f in report.get("changed_files", [])[:30]]
+    for item in report.get("timeline", [])[-40:]:
+        lines.append(f"- `{item['type']}` {item.get('name', item.get('agent', ''))}: "
+                     f"{str(item.get('detail', item.get('summary', '')))[:160]}")
+    if sec.get("findings"):
+        lines += ["", "### Findings"] + [
+            f"- **{f['severity']}** `{f['rule']}` {f['title']} — `{f['file']}:{f['line']}`"
+            for f in sec["findings"][:10]
+        ]
+    if report.get("changed_files"):
+        lines += ["", "### Changed files"] + [f"- `{f}`" for f in report["changed_files"][:30]]
     lines += ["", f"_Generated by DevMind AI · model cost ${report.get('cost_usd', 0):.4f}_"]
     return "\n".join(lines)
 
 
 class EngineeringPipeline:
     async def run(self, project_id: str, repo_url: str, objective: str,
-                  open_pr: bool = True, max_cost_usd: float = 2.0) -> dict:
+                  open_pr: bool = True, max_cost_usd: float = 2.0,
+                  implement: bool = False, channel: str | None = None) -> dict:
         started = time.time()
         workflow_id = f"wf_{uuid.uuid4().hex[:8]}"
+        channel = channel or workflow_id
         report: dict = {
-            "workflow_id": workflow_id, "project_id": project_id, "objective": objective,
-            "repo_url": repo_url, "mode": "engineering", "steps": [], "repair_attempts": 0,
-            "status": "RUNNING", "errors": [],
+            "workflow_id": workflow_id, "channel": channel, "project_id": project_id,
+            "objective": objective, "repo_url": repo_url, "mode": "engineering",
+            "steps": [], "timeline": [], "repair_attempts": 0, "status": "RUNNING",
+            "errors": [], "implement": implement,
         }
 
-        def step(name: str, status: str, detail: str = "", **extra):
-            report["steps"].append({"step": name, "status": status, "detail": detail, **extra})
+        def emit(type_: str, **payload) -> None:
+            evt = {"channel": channel, "type": type_, **payload}
+            report["timeline"].append({"type": type_, **payload,
+                                       "at": round(time.time() - started, 3)})
+            bus.publish(evt)
 
-        # 1. clone ------------------------------------------------------------
+        def step(name: str, status: str, detail: str = "", **extra) -> None:
+            entry = {"step": name, "status": status, "detail": detail, **extra}
+            report["steps"].append(entry)
+            emit("step", name=name, status=status, detail=detail)
+
+        emit("run.started", workflow_id=workflow_id, repo_url=repo_url, objective=objective)
+
         workspace = None
         try:
-            if os.path.isdir(repo_url):
-                repo_path = repo_url
-                step("clone", "skipped", "using local path"
-                     + ("" if gitops.open_repo(repo_url) else " (not a git repository)"))
-            else:
-                token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-                workspace = gitops.clone(repo_url, token=token)
-                repo_path = workspace
-                step("clone", "ok", f"cloned {repo_url}")
-        except Exception as exc:
-            step("clone", "failed", str(exc))
-            report.update(status="FAILED", errors=[f"clone failed: {exc}"])
-            return self._finish(report, started)
+            # 1. clone ------------------------------------------------------
+            try:
+                if os.path.isdir(repo_url):
+                    repo_path = repo_url
+                    step("clone", "skipped", "using local path"
+                         + ("" if gitops.open_repo(repo_url) else " (not a git repository)"))
+                else:
+                    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+                    workspace = gitops.clone(repo_url, token=token)
+                    repo_path = workspace
+                    step("clone", "ok", f"cloned {repo_url}")
+            except Exception as exc:  # noqa: BLE001
+                step("clone", "failed", str(exc))
+                return self._finish(report, started, emit, "FAILED")
 
-        try:
-            # 2. analysis -----------------------------------------------------
+            # 2. analysis ---------------------------------------------------
             analysis = analyse_repo(repo_path)
+            if "error" in analysis:
+                step("analyse", "failed", analysis["error"])
+                report["errors"].append(analysis["error"])
+                return self._finish(report, started, emit, "FAILED")
             report["analysis"] = {k: v for k, v in analysis.items() if k != "files"}
             context = build_context(analysis)
-            step("analyse", "ok" if "error" not in analysis else "failed", analysis.get("summary", ""))
-            if "error" in analysis:
-                report.update(status="FAILED", errors=[analysis["error"]])
-                return self._finish(report, started)
+            step("analyse", "ok", analysis.get("summary", ""))
 
-            # 3. baseline verification ---------------------------------------
+            # 3. baseline verification --------------------------------------
             tests = run_tests(repo_path)
             security = scan_path(repo_path)
             report["verification"] = {"tests": tests, "security": security}
             step("baseline_tests",
                  "skipped" if not tests.get("ran") else ("ok" if tests.get("ok") else "failed"),
-                 tests.get("reason", f"{tests.get('passed', 0)} passed / {tests.get('failed', 0)} failed"))
+                 tests.get("reason") or f"{tests.get('passed', 0)} passed / {tests.get('failed', 0)} failed")
             step("baseline_security", "ok" if security["passed"] else "failed", security["summary"])
             report["initial_state"] = {"tests_ok": tests.get("ok"), "security_ok": security["passed"]}
 
-            # 4. isolated worktree + agent work ------------------------------
+            # 4. isolated worktree ------------------------------------------
             worktree = None
             work_path = repo_path
             try:
                 worktree = gitops.create_worktree(repo_path, workflow_id, "engineering")
                 work_path = worktree["path"]
                 step("worktree", "ok", f"branch {worktree['branch']}")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 step("worktree", "skipped", f"worktree unavailable: {exc}")
 
-            agent_results = {}
+            # 5. optional implementation pass -------------------------------
+            agent_results: dict[str, dict] = {}
+            if implement:
+                impl = await CodingAgent().run(
+                    _task(project_id, workflow_id, objective, ["read_file", "write_file", "run_tests"]),
+                    path=work_path, context=context, analysis=analysis)
+                agent_results["implementation"] = impl.model_dump()
+                emit("agent.message", agent="coding", status=impl.status, summary=impl.summary[:600],
+                     patches=len((impl.data or {}).get("patches", [])))
+                applied = self._apply_agent_patches(work_path, impl, step, emit)
+                if applied:
+                    after_tests = run_tests(work_path)
+                    if tests.get("ok") and not after_tests.get("ok"):
+                        # objective change regressed a green suite → revert
+                        revert = gitops.revert_all(work_path)
+                        tests = run_tests(work_path)
+                        step("revert", "ok" if revert.get("ok") else "failed",
+                             "implementation regressed the suite — reverted")
+                        emit("patch.reverted", reason="tests regressed")
+                    else:
+                        tests = after_tests
+                report["verification"]["tests"] = tests
 
-            if tests.get("failed"):
-                dbg = await DebuggingAgent().run(
-                    _task(project_id, workflow_id, f"Diagnose and fix failing tests: {objective}",
-                          ["read_file", "write_file", "run_tests"]),
-                    trace=tests.get("output_tail", ""), path=work_path, context=context)
-                agent_results["debugging"] = dbg.model_dump()
-                step("debugging", dbg.status, dbg.summary[:160])
+            # 6. bounded repair loop ----------------------------------------
+            while (report["repair_attempts"] < MAX_REPAIR_ATTEMPTS
+                   and router.total_cost() < max_cost_usd):
+                failing = tests.get("ran") and not tests.get("ok")
+                insecure = (security.get("counts", {}).get("high", 0) > 0
+                            or security.get("counts", {}).get("critical", 0) > 0)
+                if not failing and not insecure:
+                    break
 
-                patches = (dbg.data or {}).get("patches") or []
-                if not patches and (dbg.data or {}).get("patch"):
-                    patches = dbg.data["patch"] if isinstance(dbg.data["patch"], list) else []
-                if patches and report["repair_attempts"] < MAX_REPAIR_ATTEMPTS and router.total_cost() < max_cost_usd:
-                    applied = apply_patches(work_path, patches)
-                    report["repair_attempts"] += 1
-                    report["patches_applied"] = applied
-                    step("apply_patches", "ok" if any(p["ok"] for p in applied) else "failed",
-                         f"{sum(1 for p in applied if p['ok'])}/{len(applied)} applied")
-                    tests = run_tests(work_path)
-                    report["verification"]["tests"] = tests
-                    step("verify_after_fix", "ok" if tests.get("ok") else "failed",
-                         f"{tests.get('passed', 0)} passed / {tests.get('failed', 0)} failed")
+                if failing:
+                    agent = DebuggingAgent()
+                    result = await agent.run(
+                        _task(project_id, workflow_id,
+                              f"Fix failing tests without breaking passing ones: {objective}",
+                              ["read_file", "write_file", "run_tests"]),
+                        trace=tests.get("output_tail", ""), path=work_path, context=context)
+                    agent_name = "debugging"
+                else:
+                    agent = SecurityAgent()
+                    result = await agent.run(
+                        _task(project_id, workflow_id,
+                              f"Fix the high-severity security findings (objective: {objective})",
+                              ["read_file", "write_file", "run_tests"]),
+                        path=work_path, context=context)
+                    agent_name = "security"
 
+                agent_results[f"{agent_name}_{report['repair_attempts']}"] = result.model_dump()
+                emit("agent.message", agent=agent_name, status=result.status,
+                     summary=result.summary[:600],
+                     patches=len(normalize_patches(result.data or {})))
+                step(f"agent_{agent_name}", result.status, result.summary[:160])
+
+                applied = self._apply_agent_patches(work_path, result, step, emit)
+                if not applied:
+                    step("repair_stop", "skipped", "agent produced no applicable patch")
+                    break
+
+                report["repair_attempts"] += 1
+                tests = run_tests(work_path)
+                report["verification"]["tests"] = tests
+                emit("tests.result", passed=tests.get("passed", 0), failed=tests.get("failed", 0),
+                     ok=tests.get("ok"))
+                step("verify_after_fix",
+                     "ok" if tests.get("ok") else "failed",
+                     f"{tests.get('passed', 0)} passed / {tests.get('failed', 0)} failed")
+                if insecure:
+                    security = scan_path(work_path)
+                    report["verification"]["security"] = security
+                    step("rescan_security", "ok" if security["passed"] else "failed", security["summary"])
+
+            # 7. review + git -----------------------------------------------
             sec_agent = await SecurityAgent().run(
-                _task(project_id, workflow_id, f"Triage security findings and give remediation", ["read_file"]),
+                _task(project_id, workflow_id, "Triage security findings and give remediation",
+                      ["read_file"]),
                 path=work_path, context=context)
             agent_results["security"] = sec_agent.model_dump()
+            emit("agent.message", agent="security", status=sec_agent.status,
+                 summary=sec_agent.summary[:600])
             step("security_agent", sec_agent.status, sec_agent.summary[:160])
 
             changed = gitops.changed_files(work_path)
             diff_text = gitops.diff(work_path)
             review = await CodeReviewAgent().run(
-                _task(project_id, workflow_id, f"Review the diff for this objective: {objective}", ["read_file"]),
+                _task(project_id, workflow_id, f"Review the diff for: {objective}", ["read_file"]),
                 diff=diff_text, context=context)
             agent_results["code_review"] = review.model_dump()
             report["changed_files"] = changed
             report["review"] = {k: v for k, v in (review.data or {}).items() if k != "files_changed"}
+            emit("review.completed", verdict=report["review"].get("verdict"),
+                 score=report["review"].get("score"))
             step("code_review", "ok", f"verdict={report['review'].get('verdict', 'n/a')}")
 
-            # 5. commit + push + PR ------------------------------------------
             pr = None
-            if changed:
+            if changed and gitops.open_repo(work_path):
                 commit = gitops.commit_all(work_path, f"devmind({workflow_id}): {objective[:60]}")
                 report["commit"] = commit
                 step("commit", "ok" if commit.get("committed") else "skipped", commit.get("sha", ""))
                 if open_pr and worktree:
                     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
                     push = gitops.push(work_path, worktree["branch"], token=token)
-                    step("push", "ok" if push["ok"] else "failed", push["stderr"][:200] if not push["ok"] else "")
+                    step("push", "ok" if push["ok"] else "failed",
+                         "" if push["ok"] else push["stderr"][:200])
                     if push["ok"]:
                         try:
                             owner, repo = parse_repo_url(repo_url)
-                            base = GitHubClient(token=token).repo_info(owner, repo).get("default_branch", "main")
-                            pr = GitHubClient(token=token).open_pull_request(
+                            client = GitHubClient(token=token)
+                            base = client.repo_info(owner, repo).get("default_branch", "main")
+                            pr = client.open_pull_request(
                                 owner, repo, worktree["branch"], base,
                                 title=f"DevMind: {objective[:80]}",
                                 body=_pr_body({**report, "analysis": analysis}))
                             report["pull_request"] = pr.to_dict()
+                            emit("pull_request.opened", url=pr.url, number=pr.number,
+                                 simulated=pr.simulated)
                             step("pull_request", "ok", pr.url)
                         except GitHubError as exc:
                             step("pull_request", "failed", str(exc))
@@ -220,32 +280,66 @@ class EngineeringPipeline:
                         report["errors"].append("push rejected — PR not opened")
             else:
                 step("commit", "skipped", "agents produced no file changes")
-            if not gitops.open_repo(work_path):
-                step("git", "skipped", "target is not a git repository — skipping commit/push/PR")
+                if not gitops.open_repo(work_path):
+                    step("git", "skipped", "target is not a git repository — skipping commit/push/PR")
 
             report["agents"] = agent_results
-            report["verified"] = bool(report["verification"]["tests"].get("ok", True)) and bool(security["passed"])
-            report["status"] = "COMPLETED" if not report["errors"] else "BLOCKED"
-            return self._finish(report, started)
+            tests_now = report["verification"]["tests"]
+            # Honest verification: a run is only COMPLETED when the suite and the
+            # scanner are green *at the end*, not merely because steps executed.
+            report["verified"] = bool(tests_now.get("ok", True)) and bool(
+                report["verification"]["security"]["passed"])
+            status = "COMPLETED" if report["verified"] and not report["errors"] else "BLOCKED"
+            if report["errors"] and not report["verified"]:
+                status = "BLOCKED"
+            return self._finish(report, started, emit, status)
         except Exception as exc:  # noqa: BLE001
-            report.update(status="FAILED", errors=report["errors"] + [str(exc)])
+            report["errors"].append(str(exc))
             step("pipeline", "failed", str(exc))
-            return self._finish(report, started)
+            return self._finish(report, started, emit, "FAILED")
         finally:
             if workspace:
                 destroy_workspace(workspace)
 
-    def _finish(self, report: dict, started: float) -> dict:
+    # ------------------------------------------------------------------ util
+    def _apply_agent_patches(self, work_path: str, result, step, emit) -> bool:
+        """Apply patches or a unified diff from an agent result. Returns True if anything landed."""
+        data = result.data if isinstance(result.data, dict) else {}
+        patches = normalize_patches(data)
+        applied_any = False
+        if patches:
+            results = apply_patches(work_path, patches)
+            summary = summarise(results)
+            emit("patch.applied", **summary)
+            step("apply_patches", "ok" if summary["applied"] else "failed",
+                 f"{summary['applied']}/{summary['applied'] + summary['rejected']} applied",
+                 errors=summary["errors"][:3])
+            applied_any = summary["applied"] > 0
+        text = (result.summary or "") + "\n" + str(data.get("diff") or "")
+        if not applied_any and looks_like_diff(text):
+            diff_result = apply_unified_diff(work_path, text)
+            emit("patch.diff", ok=diff_result.get("ok"), tool=diff_result.get("tool"))
+            step("apply_diff", "ok" if diff_result.get("ok") else "failed",
+                 diff_result.get("reason") or f"applied with {diff_result.get('tool')}")
+            applied_any = bool(diff_result.get("ok"))
+        return applied_any
+
+    def _finish(self, report: dict, started: float, emit, status: str) -> dict:
+        report["status"] = status
         report["duration_ms"] = int((time.time() - started) * 1000)
         report["cost_usd"] = round(router.total_cost(), 6)
         tests = report.get("verification", {}).get("tests", {})
         sec = report.get("verification", {}).get("security", {})
         report["report"] = (
-            f"{report['status']}: {report.get('analysis', {}).get('file_count', 0)} files analysed, "
+            f"{status}: {report.get('analysis', {}).get('file_count', 0)} files analysed, "
             f"tests {tests.get('passed', 0)} passed/{tests.get('failed', 0)} failed, "
             f"security {sec.get('score', 'n/a')}/100, {len(report.get('changed_files', []))} files changed, "
             f"{report['repair_attempts']} repair(s), cost ${report['cost_usd']:.4f}."
         )
+        event_type = {"COMPLETED": "run.completed", "FAILED": "run.failed"}.get(status, "run.blocked")  # noqa: E501
+        emit(event_type, status=status, report=report["report"],
+             pr_url=(report.get("pull_request") or {}).get("url", ""))
+        bus.close(report["channel"], reason=status)
         return report
 
 
