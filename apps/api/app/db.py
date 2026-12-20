@@ -76,6 +76,20 @@ class TestRun(Base):
     status = Column(String, default="queued")
     report = Column(JSON, default=dict)
 
+class EngineeringRun(Base):
+    """A Mode-B run: existing repository → analysis → fixes → verified PR."""
+    __tablename__ = "engineering_runs"
+    id = Column(String, primary_key=True, default=_uuid)
+    project_id = Column(String, ForeignKey("projects.id"), nullable=True)
+    repo_url = Column(String, default="")
+    objective = Column(Text, default="")
+    status = Column(String, default="QUEUED")  # QUEUED|RUNNING|COMPLETED|BLOCKED|FAILED
+    report = Column(JSON, default=dict)
+    pr_url = Column(String, default="")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id = Column(String, primary_key=True, default=_uuid)

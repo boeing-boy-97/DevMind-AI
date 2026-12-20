@@ -7,6 +7,7 @@ class AgentTask(BaseModel):
 class AgentResult(BaseModel):
     status: str; summary: str; artifacts: List[str] = []
     evidence: List[str] = []; errors: List[str] = []
+    data: dict = {}
 class AgentMessage(BaseModel):
     workflow_id: str; sender: str; receiver: str; message_type: str; payload: dict = {}
 class WorkflowState(str):

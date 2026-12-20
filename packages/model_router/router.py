@@ -2,6 +2,8 @@
 import os, time
 import httpx
 
+from packages.http_ssl import verify_path
+
 TASK_MODELS = {
     "requirement_analysis": "gpt-4o", "architecture": "gpt-4o", "coding": "gpt-4o",
     "classification": "gpt-4o-mini", "code_review": "gpt-4o", "security": "gpt-4o",
@@ -13,7 +15,7 @@ class OpenAIAdapter:
     async def complete(self, model: str, prompt: str, timeout: float = 60) -> dict:
         key = os.getenv("OPENAI_API_KEY")
         if not key: raise RuntimeError("OPENAI_API_KEY not set")
-        async with httpx.AsyncClient(timeout=timeout) as c:
+        async with httpx.AsyncClient(timeout=timeout, verify=verify_path()) as c:
             r = await c.post("https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
                 json={"model": model, "messages": [{"role": "user", "content": prompt}]})
@@ -26,7 +28,7 @@ class GeminiAdapter:
         key = os.getenv("GEMINI_API_KEY")
         if not key: raise RuntimeError("GEMINI_API_KEY not set")
         m = "gemini-1.5-pro" if "pro" in model or model.startswith("gpt") else "gemini-1.5-flash"
-        async with httpx.AsyncClient(timeout=timeout) as c:
+        async with httpx.AsyncClient(timeout=timeout, verify=verify_path()) as c:
             r = await c.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}",
                 json={"contents": [{"parts": [{"text": prompt}]}]})
             r.raise_for_status()

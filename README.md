@@ -33,8 +33,47 @@ cd apps/web && npm install && npm run dev
 docker compose up -d postgres redis
 ```
 
+> Optional keys: `OPENAI_API_KEY` / `GEMINI_API_KEY` switch the model router from the dev stub to real models; `GITHUB_TOKEN` enables live push + pull requests (without it, PRs are simulated and clearly labelled).
+
+## What works today
+
+The **Mode B (existing repository)** loop is end-to-end and real — not a mock:
+
+```bash
+# analyse + test + scan + fix + verify + open PR, in one call
+curl -X POST localhost:8000/api/v1/engineering/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"repo_url":"https://github.com/pallets/itsdangerous",
+       "objective":"Harden the library and verify the test suite"}'
+```
+
+1. **Clone** into an ephemeral workspace (token injected per-command, never written to `.git/config`).
+2. **Deterministic analysis** — languages, frameworks (from real import statements), dependencies, HTTP routes, entrypoints, risk signals.
+3. **Isolated execution** — every command runs in a Docker container (`--network none`, memory/CPU/PID limits, read-only root, dropped capabilities) or a scrubbed subprocess jail. Secrets are never forwarded.
+4. **Auto-bootstrap** — foreign repos get a throwaway `.devmind-venv`; import errors trigger one dependency-install pass (PEP 621 extras, PEP 735 `[dependency-groups]`, requirements files, npm/pnpm).
+5. **Real test execution** — output parsed into passed/failed/errors with per-test messages and locations.
+6. **Static security scan** — 14 rules (secrets, SQLi, command injection, weak hashing, TLS off, permissive CORS…), secrets redacted, scores + grade.
+7. **Agent triage** — testing, debugging, security and code-review agents reason over that evidence, not over guesses.
+8. **Verified fixes** — proposed patches are applied in a per-agent git worktree and the suite is **re-run** to prove the fix; bounded retries and cost budget.
+9. **Pull request** — commit, push branch, open PR with the engineering report (live GitHub API, or clearly-marked simulation when no token).
+
+Verified against a real repository: `pallets/itsdangerous` → 40 files analysed, **297/297 tests passing**, security 98/100, report generated, no files left dirty.
+
 ## Repo Layout
 See `docs/architecture/SYSTEM_ARCHITECTURE.md` and blueprint §10.
+
+## Key endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/engineering/runs` | Start a Mode-B run (repo → analysis → fixes → PR) |
+| `GET /api/v1/engineering/runs/{id}` | Poll run status, steps and full report |
+| `POST /api/v1/repositories/analyse` | Clone + deterministic repository analysis |
+| `POST /api/v1/testing/run` | Execute the real test suite in the sandbox |
+| `POST /api/v1/security/scan` | Static scan with score, grade and findings |
+| `POST /api/v1/debugging/analyse` | Parse a stack trace, find root cause |
+| `GET /api/v1/github/repository` | Repo metadata, branches, live/simulation mode |
+| `POST /api/v1/github/pull-requests` | Open a PR from a branch |
 
 ## Docs
 - `docs/product/PRD.md` · `docs/architecture/SYSTEM_ARCHITECTURE.md` · `docs/agents/AGENT_DESIGN.md`

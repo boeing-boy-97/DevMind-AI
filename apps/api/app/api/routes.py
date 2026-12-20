@@ -1,14 +1,23 @@
-from fastapi import APIRouter, Depends, HTTPException
+import asyncio, logging, os, tempfile, shutil
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
 import json, uuid
-from app.db import get_db, Project, Workflow, AgentTask, Repository, Artifact, TestRun, audit
+from app.db import get_db, SessionLocal, Project, Workflow, AgentTask, Repository, Artifact, TestRun, EngineeringRun, audit
 from app.auth import get_current_user
 from agents.orchestrator.orchestrator import orchestrator
 from packages.repository_indexer.indexer import analyse_repo
 from packages.event_system.events import bus
+from packages.quality.security_scanner import scan_path
+from packages.quality.test_runner import run_tests
+from packages.github_client.github_client import GitHubClient, GitHubError, parse_repo_url
+from agents.orchestrator.engineering import pipeline as engineering_pipeline
+from agents.debugging.agent import DebuggingAgent
+from packages.contracts.schemas import AgentTask
+
+log = logging.getLogger("devmind.routes")
 
 router = APIRouter()
 AGENTS = [
@@ -109,28 +118,243 @@ def connect_repo(r: RepoIn, db: Session = Depends(get_db), user=Depends(get_curr
 
 @router.get("/repositories/{rid}/analysis")
 def repo_analysis(rid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    return analyse_repo(".")
+    repo = db.query(Repository).filter(Repository.id == rid).first()
+    if not repo:
+        raise HTTPException(404, "Repository not found")
+    if repo.analysis and repo.analysis.get("file_count"):
+        return repo.analysis
+    return {"status": "not_analysed", "repo_url": repo.repo_url,
+            "hint": "POST /api/v1/repositories/analyse with this repo_url"}
+
+
+class AnalyseIn(BaseModel):
+    repo_url: Optional[str] = None
+    path: Optional[str] = None
+    project_id: Optional[str] = None
+    persist: bool = True
+
+
+@router.post("/repositories/analyse")
+def analyse_endpoint(body: AnalyseIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Clone (if a URL is given) and deterministically analyse a repository."""
+    from execution.git import gitops
+    workspace = None
+    try:
+        if body.path and os.path.isdir(body.path):
+            path = body.path
+        elif body.repo_url:
+            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+            workspace = gitops.clone(body.repo_url, token=token)
+            path = workspace
+        else:
+            raise HTTPException(400, "provide repo_url or path")
+        analysis = analyse_repo(path)
+        if "error" in analysis:
+            raise HTTPException(422, analysis["error"])
+        analysis.pop("path", None)
+        if body.repo_url and body.persist and body.project_id:
+            repo = db.query(Repository).filter(Repository.project_id == body.project_id,
+                                               Repository.repo_url == body.repo_url).first()
+            if not repo:
+                repo = Repository(project_id=body.project_id, repo_url=body.repo_url)
+                db.add(repo)
+            repo.analysis = analysis
+            db.commit()
+        audit(db, "repo.analyse", user["email"])
+        return analysis
+    except GitHubError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        if workspace and os.path.isdir(workspace):
+            shutil.rmtree(workspace, ignore_errors=True)
+
+
+class TestRunIn(BaseModel):
+    project_id: Optional[str] = None
+    path: Optional[str] = None
+    repo_url: Optional[str] = None
+
 
 @router.post("/testing/run")
-def run_testing(body: dict, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    tr = TestRun(project_id=body.get("project_id"), status="queued", report={"suite": body.get("suite", "unit")})
-    db.add(tr); db.commit(); db.refresh(tr)
-    return {"id": tr.id, "status": "queued"}
+def run_testing(body: TestRunIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Execute the repository's real test suite inside the sandbox."""
+    from execution.git import gitops
+    workspace = None
+    try:
+        if body.path and os.path.isdir(body.path):
+            path = body.path
+        elif body.repo_url:
+            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+            workspace = gitops.clone(body.repo_url, token=token)
+            path = workspace
+        else:
+            path = os.environ.get("DEVMIND_REPO_PATH", ".")
+        report = run_tests(path)
+        tr = TestRun(project_id=body.project_id,
+                     status="passed" if report.get("ok") else "failed", report=report)
+        db.add(tr); db.commit(); db.refresh(tr)
+        audit(db, "testing.run", user["email"])
+        return {"id": tr.id, "status": tr.status, **report}
+    except GitHubError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        if workspace and os.path.isdir(workspace):
+            shutil.rmtree(workspace, ignore_errors=True)
+
+
+class DebugIn(BaseModel):
+    error: str = ""
+    path: Optional[str] = None
+
 
 @router.post("/debugging/analyse")
-def debug_analyse(body: dict, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    return {"status": "queued", "root_cause": "pending analysis", "error": body.get("error", "")[:200]}
+async def debug_analyse(body: DebugIn, user=Depends(get_current_user)):
+    """Parse a real stack trace and produce a grounded root-cause analysis."""
+    agent = DebuggingAgent()
+    task = AgentTask(task_id=uuid.uuid4().hex[:8], project_id="adhoc", workflow_id="debug",
+                     objective="Find the root cause and propose a minimal patch",
+                     allowed_tools=["read_file"])
+    result = await agent.run(task, trace=body.error, path=body.path or os.environ.get("DEVMIND_REPO_PATH", "."))
+    return {"status": result.status, "summary": result.summary,
+            "root_cause": (result.data or {}).get("message") if isinstance(result.data, dict) else None,
+            "analysis": result.data, "evidence": result.evidence}
+
+
+class ScanIn(BaseModel):
+    path: Optional[str] = None
+    repo_url: Optional[str] = None
+
+
+@router.post("/security/scan")
+def security_scan(body: ScanIn, user=Depends(get_current_user)):
+    from execution.git import gitops
+    workspace = None
+    try:
+        if body.path and os.path.isdir(body.path):
+            return scan_path(body.path)
+        if body.repo_url:
+            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+            workspace = gitops.clone(body.repo_url, token=token)
+            return scan_path(workspace)
+        return scan_path(os.environ.get("DEVMIND_REPO_PATH", "."))
+    except GitHubError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        if workspace and os.path.isdir(workspace):
+            shutil.rmtree(workspace, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# Engineering runs (Mode B): repo → analysis → fixes → verified PR
+# --------------------------------------------------------------------------
+class EngineeringIn(BaseModel):
+    project_id: Optional[str] = None
+    repo_url: str
+    objective: str
+    open_pr: bool = True
+
+
+def _run_engineering(run_id: str, project_id: str, repo_url: str, objective: str, open_pr: bool):
+    db = SessionLocal()
+    try:
+        run = db.query(EngineeringRun).filter(EngineeringRun.id == run_id).first()
+        if not run:
+            return
+        run.status = "RUNNING"
+        db.commit()
+        result = asyncio.run(engineering_pipeline.run(project_id or "", repo_url, objective, open_pr=open_pr))
+        run.status = result.get("status", "FAILED")
+        run.report = result
+        run.pr_url = (result.get("pull_request") or {}).get("url", "")
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - surfaced to the run record
+        log.exception("engineering run %s crashed", run_id)
+        run = db.query(EngineeringRun).filter(EngineeringRun.id == run_id).first()
+        if run:
+            run.status = "FAILED"
+            run.report = {"error": str(exc)}
+            db.commit()
+    finally:
+        db.close()
+
+
+@router.post("/engineering/runs")
+def create_engineering_run(body: EngineeringIn, background: BackgroundTasks,
+                           db: Session = Depends(get_db), user=Depends(get_current_user)):
+    if body.project_id and not db.query(Project).filter(Project.id == body.project_id).first():
+        raise HTTPException(404, "Project not found")
+    if not body.objective.strip():
+        raise HTTPException(400, "objective is required")
+    run = EngineeringRun(project_id=body.project_id, repo_url=body.repo_url,
+                         objective=body.objective, status="QUEUED", report={})
+    db.add(run); db.commit(); db.refresh(run)
+    audit(db, "engineering.run", user["email"])
+    background.add_task(_run_engineering, run.id, body.project_id or "", body.repo_url, body.objective, body.open_pr)
+    return {"id": run.id, "status": run.status, "repo_url": run.repo_url}
+
+
+@router.get("/engineering/runs")
+def list_engineering_runs(limit: int = 20, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    rows = db.query(EngineeringRun).order_by(EngineeringRun.created_at.desc()).limit(limit).all()
+    return [{"id": r.id, "status": r.status, "repo_url": r.repo_url, "objective": r.objective,
+             "pr_url": r.pr_url, "created_at": r.created_at.isoformat() if r.created_at else None}
+            for r in rows]
+
+
+@router.get("/engineering/runs/{rid}")
+def get_engineering_run(rid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    run = db.query(EngineeringRun).filter(EngineeringRun.id == rid).first()
+    if not run:
+        raise HTTPException(404, "Engineering run not found")
+    return {"id": run.id, "status": run.status, "repo_url": run.repo_url, "objective": run.objective,
+            "pr_url": run.pr_url, "report": run.report or {}}
+
+
+# --------------------------------------------------------------------------
+# GitHub
+# --------------------------------------------------------------------------
+@router.get("/github/repository")
+def github_repository(repo_url: str, user=Depends(get_current_user)):
+    try:
+        owner, name = parse_repo_url(repo_url)
+        client = GitHubClient()
+        return {**client.repo_info(owner, name), "owner": owner, "name": name,
+                "live": client.live, "branches": client.list_branches(owner, name)[:20]}
+    except GitHubError as exc:
+        raise HTTPException(400, str(exc))
+
+
+class PrIn(BaseModel):
+    repo_url: str
+    head: str
+    base: str = "main"
+    title: str
+    body: str = ""
+
+
+@router.post("/github/pull-requests")
+def github_open_pr(body: PrIn, user=Depends(get_current_user)):
+    try:
+        owner, name = parse_repo_url(body.repo_url)
+        pr = GitHubClient().open_pull_request(owner, name, body.head, body.base, body.title, body.body)
+        return pr.to_dict()
+    except GitHubError as exc:
+        raise HTTPException(502, str(exc))
+
 
 @router.post("/deployments")
 def deploy(body: dict, db: Session = Depends(get_db), user=Depends(get_current_user)):
     audit(db, "deploy.prepare", user["email"])
-    return {"status": "prepared", "environment": body.get("environment", "staging"), "requires_approval": body.get("environment") == "production"}
+    env = body.get("environment", "staging")
+    return {"status": "prepared", "environment": env, "requires_approval": env == "production"}
+
 
 @router.get("/artifacts/{aid}")
 def artifact(aid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     a = db.query(Artifact).filter(Artifact.id == aid).first()
     if not a: raise HTTPException(404, "Artifact not found")
     return {"id": a.id, "type": a.type, "content": a.content}
+
 
 @router.get("/billing/usage")
 def billing_usage(user=Depends(get_current_user)):
