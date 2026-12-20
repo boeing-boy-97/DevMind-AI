@@ -36,10 +36,11 @@ from packages.repository_indexer.indexer import analyse_repo, build_context
 MAX_REPAIR_ATTEMPTS = 3
 
 
-def _task(project_id: str, workflow_id: str, objective: str, tools: list[str]) -> AgentTask:
+def _task(project_id: str, workflow_id: str, objective: str, tools: list[str],
+          channel: str | None = None) -> AgentTask:
     return AgentTask(task_id=uuid.uuid4().hex[:8], project_id=project_id, workflow_id=workflow_id,
                      objective=objective, acceptance_criteria=["evidence attached", "verified"],
-                     allowed_tools=tools)
+                     allowed_tools=tools, channel=channel)
 
 
 # Backwards-compatible re-export (older callers/tests import it from here).
@@ -159,7 +160,7 @@ class EngineeringPipeline:
             agent_results: dict[str, dict] = {}
             if implement:
                 impl = await CodingAgent().run(
-                    _task(project_id, workflow_id, objective, ["read_file", "write_file", "run_tests"]),
+                    _task(project_id, workflow_id, objective, ["read_file", "write_file", "run_tests"], channel=channel),
                     path=work_path, context=context, analysis=analysis)
                 agent_results["implementation"] = impl.model_dump()
                 emit("agent.message", agent="coding", status=impl.status, summary=impl.summary[:600],
@@ -192,7 +193,7 @@ class EngineeringPipeline:
                     result = await agent.run(
                         _task(project_id, workflow_id,
                               f"Fix failing tests without breaking passing ones: {objective}",
-                              ["read_file", "write_file", "run_tests"]),
+                              ["read_file", "write_file", "run_tests"], channel=channel),
                         trace=tests.get("output_tail", ""), path=work_path, context=context)
                     agent_name = "debugging"
                 else:
@@ -200,7 +201,7 @@ class EngineeringPipeline:
                     result = await agent.run(
                         _task(project_id, workflow_id,
                               f"Fix the high-severity security findings (objective: {objective})",
-                              ["read_file", "write_file", "run_tests"]),
+                              ["read_file", "write_file", "run_tests"], channel=channel),
                         path=work_path, context=context)
                     agent_name = "security"
 
@@ -231,7 +232,7 @@ class EngineeringPipeline:
             # 7. review + git -----------------------------------------------
             sec_agent = await SecurityAgent().run(
                 _task(project_id, workflow_id, "Triage security findings and give remediation",
-                      ["read_file"]),
+                      ["read_file"], channel=channel),
                 path=work_path, context=context)
             agent_results["security"] = sec_agent.model_dump()
             emit("agent.message", agent="security", status=sec_agent.status,
@@ -241,7 +242,7 @@ class EngineeringPipeline:
             changed = gitops.changed_files(work_path)
             diff_text = gitops.diff(work_path)
             review = await CodeReviewAgent().run(
-                _task(project_id, workflow_id, f"Review the diff for: {objective}", ["read_file"]),
+                _task(project_id, workflow_id, f"Review the diff for: {objective}", ["read_file"], channel=channel),
                 diff=diff_text, context=context)
             agent_results["code_review"] = review.model_dump()
             report["changed_files"] = changed
